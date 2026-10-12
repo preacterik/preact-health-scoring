@@ -1,5 +1,9 @@
 from typing import Dict, Any, Optional
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 class HealthFactorScorer:
     """
     Scores health factor based on survey responses.
@@ -33,7 +37,7 @@ class HealthFactorScorer:
         """Get the numeric question_key for a given question_id."""
         return self.question_map.get(question_id)
 
-    def _get_response(self, responses: Dict[int,Any], question_id: str, default: Any = None) -> Any:
+    def _get_response(self, responses: Dict[int, Any], question_id: str, default: Any = None) -> Any:
         """Return the coerced response for a logical question_id using the question_map."""
         q_key = self._get_question_key(question_id)
         if q_key is None:
@@ -51,30 +55,30 @@ class HealthFactorScorer:
           - days: number of days per week (0-7)
           - amount: exercise amount per session
         """
-        print(f"\n=== DEBUG: HealthFactorScorer.score ===")
+        logger.debug(f"\n=== DEBUG: HealthFactorScorer.score ===")
         health_responses = survey_data.get("health", {})
-        print(f"Health responses: {list(health_responses.keys())}")
+        logger.debug(f"Health responses: {list(health_responses.keys())}")
         sex = survey_data.get("sex_country", {}).get("sex")
-        print(f"Sex: {sex}")
+        logger.debug(f"Sex: {sex}")
         
         # Get condition keys from comorbidity scoring (if available)
         personal_condition_keys = survey_data.get('personal_condition_keys', [])
-        print(f"Personal condition keys available: {personal_condition_keys}")
+        logger.debug(f"Personal condition keys available: {personal_condition_keys}")
         
         # Initialize sub-scores
         income_score = self._income(health_responses)
-        print(f"  Income score: {income_score}")
+        logger.debug(f"  Income score: {income_score}")
         
         education_score = self._education(health_responses)
-        print(f"  Education score: {education_score}")
+        logger.debug(f"  Education score: {education_score}")
         
         nutrition_score = self._nutrition(health_responses)
-        print(f"  Nutrition score: {nutrition_score}")
+        logger.debug(f"  Nutrition score: {nutrition_score}")
         
         exercise_score = self._exercise(health_responses)
-        print(f"  Exercise score: {exercise_score}")
+        logger.debug(f"  Exercise score: {exercise_score}")
         
-        # Extract exercise data for BMI calculation
+        # Extract exercise data for BMI muscular build detection
         exercise_data = {
             'do': self._get_response(health_responses, "exercise"),
             'days': self._get_response(health_responses, "exercisedayperweek", 0),
@@ -82,20 +86,20 @@ class HealthFactorScorer:
         }
         
         sleep_score = self._sleep(health_responses)
-        print(f"  Sleep score: {sleep_score}")
+        logger.debug(f"  Sleep score: {sleep_score}")
         
         immunesystem_score = self._immunesystem(health_responses, personal_condition_keys)
-        print(f"  Immune system score: {immunesystem_score}")
+        logger.debug(f"  Immune system score: {immunesystem_score}")
         
         mental_health_score = self._mental_health(health_responses, sex)
-        print(f"  Mental health score: {mental_health_score}")
+        logger.debug(f"  Mental health score: {mental_health_score}")
         
         # Combine all scores
         total_health = (
             income_score + education_score + exercise_score + sleep_score + 
             nutrition_score + immunesystem_score + mental_health_score
         )
-        print(f"Total Health Factor: {total_health}")
+        logger.debug(f"Total Health Factor: {total_health}")
         return (total_health, exercise_score, nutrition_score, exercise_data)
     
     def _income(self, responses: Dict[int, Any]) -> float:
@@ -124,7 +128,7 @@ class HealthFactorScorer:
         income = self._get_response(responses, "income")
         finance = self._get_response(responses, "finance")
         
-        print(f"    _income: raw income = {income}, raw finance = {finance}")
+        logger.debug(f"    _income: raw income = {income}, raw finance = {finance}")
         
         # Default to worst case if missing
         income_value = 1.0  # Default: No income
@@ -135,15 +139,15 @@ class HealthFactorScorer:
             val = str(income).strip().lower()
             if "active" in val or val == "yes":
                 income_value = 3.0  # Best: Active income
-                print(f"    _income: income='{val}' -> value=3.0 (active)")
+                logger.debug(f"    _income: income='{val}' -> value=3.0 (active)")
             elif "other" in val or "family" in val or "friend" in val:
                 income_value = 2.0  # Middle: Income from other sources
-                print(f"    _income: income='{val}' -> value=2.0 (other)")
+                logger.debug(f"    _income: income='{val}' -> value=2.0 (other)")
             else:
                 income_value = 1.0  # Worst: No income
-                print(f"    _income: income='{val}' -> value=1.0 (none)")
+                logger.debug(f"    _income: income='{val}' -> value=1.0 (none)")
         else:
-            print(f"    _income: income=None -> value=1.0 (default worst)")
+            logger.debug(f"    _income: income=None -> value=1.0 (default worst)")
         
         # Parse finance response with exact string matching
         if finance is not None:
@@ -152,24 +156,24 @@ class HealthFactorScorer:
             # Check for exact matches first (case-insensitive)
             if "no financial concerns" in val or "do not have any concerns about money" in val:
                 finance_value = 3.0  # Best: No concerns
-                print(f"    _finance: finance='{val}' -> value=3.0 (no concerns)")
+                logger.debug(f"    _finance: finance='{val}' -> value=3.0 (no concerns)")
             elif "some financial concerns" in val or "money is a concern but does not add to my stress" in val:
                 finance_value = 2.0  # Middle: Some concerns but no stress
-                print(f"    _finance: finance='{val}' -> value=2.0 (some concerns)")
+                logger.debug(f"    _finance: finance='{val}' -> value=2.0 (some concerns)")
             elif "very concerned about my finances" in val or "money is of great concern to me and causes additional stress" in val or "great concern" in val:
                 finance_value = 1.0  # Worst: Very concerned, causes stress
-                print(f"    _finance: finance='{val}' -> value=1.0 (great concern/stress)")
+                logger.debug(f"    _finance: finance='{val}' -> value=1.0 (great concern/stress)")
             else:
                 # If string doesn't match known patterns, log warning and default to middle
                 finance_value = 2.0
-                print(f"    _finance: WARNING - finance='{val}' -> no exact match, defaulting to 2.0")
+                logger.warning(f"    _finance: WARNING - finance='{val}' -> no exact match, defaulting to 2.0")
         else:
-            print(f"    _finance: finance=None -> value=3.0 (not provided, assume no concerns)")
+            logger.debug(f"    _finance: finance=None -> value=3.0 (not provided, assume no concerns)")
         
         # Calculate final score: 10 * (income/3) * (finance/3)
         score = 10.0 * (income_value / 3.0) * (finance_value / 3.0)
         
-        print(f"    _income: final calculation: 10 * {income_value}/3 * {finance_value}/3 = {score:.2f}")
+        logger.debug(f"    _income: final calculation: 10 * {income_value}/3 * {finance_value}/3 = {score:.2f}")
         return score
 
     def _education(self, responses: Dict[int, Any]) -> float:
@@ -178,9 +182,9 @@ class HealthFactorScorer:
         Maps 6 education levels to 1/6 through 6/6 fractions.
         """
         education = self._get_response(responses, "education")
-        print(f"    _education: raw value = {education}")
+        logger.debug(f"    _education: raw value = {education}")
         if education is None:
-            print(f"    _education: returning 0.0 (None)")
+            logger.debug(f"    _education: returning 0.0 (None)")
             return 0.0
 
         val = str(education).strip()
@@ -204,7 +208,7 @@ class HealthFactorScorer:
             fraction = 0.0  # Unknown education level
         
         score = 10.0 * fraction
-        print(f"    _education: '{val}' -> fraction={fraction}, score={score}")
+        logger.debug(f"    _education: '{val}' -> fraction={fraction}, score={score}")
         return score
 
     def _exercise(self, responses: Dict[int, Any]) -> float:
@@ -217,16 +221,16 @@ class HealthFactorScorer:
         Returns 0-10 score. If "Not currently", scales result by 0.1.
         """
         exercise_do = self._get_response(responses, "exercise")
-        print(f"    _exercise: raw value = {exercise_do}")
+        logger.debug(f"    _exercise: raw value = {exercise_do}")
         if exercise_do is None:
-            print(f"    _exercise: returning 0.0 (None)")
+            logger.debug(f"    _exercise: returning 0.0 (None)")
             return 0.0
 
         do_val = str(exercise_do).strip().lower()
         
         # No exercise
         if do_val == "no":
-            print(f"    _exercise: 'no' -> 0.0")
+            logger.debug(f"    _exercise: 'no' -> 0.0")
             return 0.0
         
         # Not currently exercising
@@ -234,23 +238,23 @@ class HealthFactorScorer:
             # Compute score from frequency/amount, but scale by 0.1
             score = self._compute_weekly_exercise_hours(responses)
             final_score = score * 0.1
-            print(f"    _exercise: 'not currently' -> base={score}, scaled={final_score}")
+            logger.debug(f"    _exercise: 'not currently' -> base={score}, scaled={final_score}")
             return final_score
         
         # Yes, exercising
         if do_val == "yes":
             score = self._compute_weekly_exercise_hours(responses)
-            print(f"    _exercise: 'yes' -> {score}")
+            logger.debug(f"    _exercise: 'yes' -> {score}")
             return score
         
-        print(f"    _exercise: unknown '{do_val}' -> 0.0")
+        logger.debug(f"    _exercise: unknown '{do_val}' -> 0.0")
         return 0.0
 
     def _compute_weekly_exercise_hours(self, responses: Dict[int, Any]) -> float:
         """Helper to compute weekly exercise hours and map to 6-tier scale."""
         exercise_days = self._get_response(responses, "exercisedayperweek", 0)
         exercise_amount = self._get_response(responses, "exerciseamount")
-        print(f"      exercise_days={exercise_days}, exercise_amount={exercise_amount}")
+        logger.debug(f"      exercise_days={exercise_days}, exercise_amount={exercise_amount}")
         
         try:
             days = float(exercise_days) if exercise_days is not None else 0
@@ -262,7 +266,7 @@ class HealthFactorScorer:
         
         # Compute weekly hours
         weekly_hours = days * hours_per_session
-        print(f"      weekly_hours={weekly_hours} (days={days} * hours_per_session={hours_per_session})")
+        logger.debug(f"      weekly_hours={weekly_hours} (days={days} * hours_per_session={hours_per_session})")
         
         # Map to 6-tier scale
         if weekly_hours >= 3.5:
@@ -308,13 +312,13 @@ class HealthFactorScorer:
         Returns 0-10 score based on hours per night.
         """
         sleep_amount = self._get_response(responses, "sleepamount")
-        print(f"    _sleep: raw value = {sleep_amount}")
+        logger.debug(f"    _sleep: raw value = {sleep_amount}")
         if sleep_amount is None:
-            print(f"    _sleep: returning 0.0 (None)")
+            logger.debug(f"    _sleep: returning 0.0 (None)")
             return 0.0
         
         hours_per_night = self._parse_sleep_amount(sleep_amount)
-        print(f"    _sleep: parsed hours = {hours_per_night}")
+        logger.debug(f"    _sleep: parsed hours = {hours_per_night}")
         
         # Map to 6-tier scale based on sleep hours
         # Optimal is 7-8 hours
@@ -360,24 +364,24 @@ class HealthFactorScorer:
         Even with no balanced diet, there is still some nutrition intake.
         """
         nutrition = self._get_response(responses, "balanceddiet")
-        print(f"    _nutrition: raw value = {nutrition}")
+        logger.debug(f"    _nutrition: raw value = {nutrition}")
         if nutrition is None:
-            print(f"    _nutrition: returning 5.0 (default - some nutrition)")
+            logger.debug(f"    _nutrition: returning 5.0 (default - some nutrition)")
             return 5.0
 
         val = str(nutrition).strip().lower()
         
         if val == "yes":
             score = 10.0
-            print(f"    _nutrition: '{val}' -> {score}")
+            logger.debug(f"    _nutrition: '{val}' -> {score}")
             return score
         elif val == "unsure":
             score = 7.5  # Moderate credit for uncertainty
-            print(f"    _nutrition: '{val}' -> {score}")
+            logger.debug(f"    _nutrition: '{val}' -> {score}")
             return score
         else:  # "No"
             score = 5.0  # Poor nutrition
-            print(f"    _nutrition: '{val}' -> {score}")
+            logger.debug(f"    _nutrition: '{val}' -> {score}")
             return score
 
     def _immunesystem(self, responses: Dict[int, Any], condition_keys: list = None) -> float:
@@ -398,11 +402,11 @@ class HealthFactorScorer:
         vaccinations = self._get_response(responses, "vaccinations")
         allergies = self._get_response(responses, "allergies")  # Check if there's an allergy question
         
-        print(f"    _immunesystem: vaccinations={vaccinations}, allergies={allergies}")
-        print(f"    _immunesystem: condition_keys={condition_keys}")
+        logger.debug(f"    _immunesystem: vaccinations={vaccinations}, allergies={allergies}")
+        logger.debug(f"    _immunesystem: condition_keys={condition_keys}")
         
         if vaccinations is None:
-            print(f"    _immunesystem: returning 0.0 (None)")
+            logger.debug(f"    _immunesystem: returning 0.0 (None)")
             return 0.0
 
         val = str(vaccinations).strip().lower()
@@ -412,16 +416,16 @@ class HealthFactorScorer:
         if "not vaccin" in val or "not vaccin" in val or val == "no":
             base_score = 3.0
             is_vaccinating = False
-            print(f"    _immunesystem: '{val}' (not vaccinating) -> base_score=3.0")
+            logger.debug(f"    _immunesystem: '{val}' (not vaccinating) -> base_score=3.0")
         # Check for "yes" or "vaccinating" (without "not") patterns
         elif val == "yes" or ("vaccinat" in val and "not" not in val):
             base_score = 10.0
             is_vaccinating = True
-            print(f"    _immunesystem: '{val}' (vaccinating) -> base_score=10.0")
+            logger.debug(f"    _immunesystem: '{val}' (vaccinating) -> base_score=10.0")
         else:
             base_score = 0.0
             is_vaccinating = False
-            print(f"    _immunesystem: '{val}' (unknown) -> base_score=0.0")
+            logger.debug(f"    _immunesystem: '{val}' (unknown) -> base_score=0.0")
         
         # Check for allergies or immune-related conditions
         has_immune_concern = False
@@ -431,7 +435,7 @@ class HealthFactorScorer:
             allergy_val = str(allergies).strip().lower()
             if allergy_val == "yes" or allergy_val == "true":
                 has_immune_concern = True
-                print(f"    _immunesystem: has allergies -> immune_concern=True")
+                logger.debug(f"    _immunesystem: has allergies -> immune_concern=True")
         
         # Check for immune-related comorbidity conditions
         # Common immune-related condition keys (these may vary by your lookup table)
@@ -445,35 +449,35 @@ class HealthFactorScorer:
             for key in condition_keys:
                 if key in immune_condition_keys:
                     has_immune_concern = True
-                    print(f"    _immunesystem: has immune-related condition (key={key}) -> immune_concern=True")
+                    logger.debug(f"    _immunesystem: has immune-related condition (key={key}) -> immune_concern=True")
                     break
         
         # Adjust base score if immune concerns present
         if has_immune_concern:
             if is_vaccinating:
                 base_score = 7.5
-                print(f"    _immunesystem: vaccinating WITH immune concerns -> adjusted base_score=7.5")
+                logger.debug(f"    _immunesystem: vaccinating WITH immune concerns -> adjusted base_score=7.5")
             else:
                 base_score = 1.0
-                print(f"    _immunesystem: NOT vaccinating WITH immune concerns -> adjusted base_score=1.0")
+                logger.debug(f"    _immunesystem: NOT vaccinating WITH immune concerns -> adjusted base_score=1.0")
         
         # Get perceived health rating (q42): range 1-5
         perceived_health = self._get_response(responses, "perceivedhealth", 1)
-        print(f"    _immunesystem: perceived_health (raw) = {perceived_health}")
+        logger.debug(f"    _immunesystem: perceived_health (raw) = {perceived_health}")
         
         try:
             perceived_health_value = float(perceived_health)
         except (ValueError, TypeError) as e:
-            print(f"    _immunesystem: failed to convert perceived_health to float: {e}, using 1.0")
+            logger.debug(f"    _immunesystem: failed to convert perceived_health to float: {e}, using 1.0")
             perceived_health_value = 1.0
         
         # Clamp to valid range 1-5
         perceived_health_value = max(1.0, min(5.0, perceived_health_value))
-        print(f"    _immunesystem: perceived_health_value (clamped) = {perceived_health_value}")
+        logger.debug(f"    _immunesystem: perceived_health_value (clamped) = {perceived_health_value}")
         
         # Apply perceived health multiplier
         final_score = base_score * (perceived_health_value / 5.0)
-        print(f"    _immunesystem: final_score = {base_score} * ({perceived_health_value}/5) = {final_score:.2f}")
+        logger.debug(f"    _immunesystem: final_score = {base_score} * ({perceived_health_value}/5) = {final_score:.2f}")
         
         return final_score
 
@@ -498,59 +502,59 @@ class HealthFactorScorer:
         Returns score based on gender-specific prevalence and severity from lookup table.
         """
         mentalhealth = self._get_response(responses, "mentalhealth")
-        print(f"    _mental_health: raw mentalhealth = {mentalhealth}, sex = {sex}")
+        logger.debug(f"    _mental_health: raw mentalhealth = {mentalhealth}, sex = {sex}")
         if not self.mental_health_lookup:
-            print(f"    _mental_health: No lookup table, returning 0.0")
+            logger.debug(f"    _mental_health: No lookup table, returning 0.0")
             return 0.0
         
         if mentalhealth is None:
-            print(f"    _mental_health: mentalhealth is None, returning 0.0")
+            logger.debug(f"    _mental_health: mentalhealth is None, returning 0.0")
             return 0.0
         
         mentalhealth_val = str(mentalhealth).strip().lower()
-        print(f"    _mental_health: mentalhealth_val after lower() = '{mentalhealth_val}'")
+        logger.debug(f"    _mental_health: mentalhealth_val after lower() = '{mentalhealth_val}'")
 
         # Determine if we should score mental health and what multiplier to use
         score_multiplier = 1.0
         if mentalhealth_val == "yes":
             score_multiplier = 1.0
-            print(f"    _mental_health: 'yes' - full impact (multiplier=1.0)")
+            logger.debug(f"    _mental_health: 'yes' - full impact (multiplier=1.0)")
         elif mentalhealth_val in ["i have previously", "not currently"]:
             score_multiplier = 0.75
-            print(f"    _mental_health: '{mentalhealth_val}' - reduced impact (multiplier=0.75)")
+            logger.debug(f"    _mental_health: '{mentalhealth_val}' - reduced impact (multiplier=0.75)")
         elif mentalhealth_val == "no":
             # No mental health conditions = sum will be 0, formula becomes 10 * (perceived_health/5)
-            print(f"    _mental_health: '{mentalhealth_val}' - no conditions, will use empty condition list")
+            logger.debug(f"    _mental_health: '{mentalhealth_val}' - no conditions, will use empty condition list")
             score_multiplier = 1.0
         else:
-            print(f"    _mental_health: '{mentalhealth_val}' - unknown value, returning 0.0")
+            logger.debug(f"    _mental_health: '{mentalhealth_val}' - unknown value, returning 0.0")
             return 0.0
         
         if sex is None:
-            print(f"    _mental_health: sex is None, returning 0.0")
+            logger.debug(f"    _mental_health: sex is None, returning 0.0")
             return 0.0
         
         gender = str(sex).strip().title()  # "Male" or "Female" or "Intersex"
-        print(f"    _mental_health: gender = '{gender}'")
+        logger.debug(f"    _mental_health: gender = '{gender}'")
         
         # Get condition key(s) from q41
         # Note: Array responses are already parsed by utils._coerce_value()
         condition_response = self._get_response(responses, "mentalhealthcondition")
-        print(f"    _mental_health: condition_response (raw) = {condition_response}, type = {type(condition_response)}")
+        logger.debug(f"    _mental_health: condition_response (raw) = {condition_response}, type = {type(condition_response)}")
         
         # If "No" to mental health, use empty list so sum = 0
         if mentalhealth_val == "no":
             condition_keys = []
-            print(f"    _mental_health: 'no' mental health conditions, using empty list")
+            logger.debug(f"    _mental_health: 'no' mental health conditions, using empty list")
         elif condition_response is None:
-            print(f"    _mental_health: condition_response is None, returning 0.0")
+            logger.debug(f"    _mental_health: condition_response is None, returning 0.0")
             return 0.0
         else:
             # condition_response should already be coerced by utils._coerce_value()
             # It will be a list if it was a JSON array, or a single value otherwise
             if isinstance(condition_response, list):
                 condition_keys = condition_response
-                print(f"    _mental_health: condition_response is a list: {condition_keys}")
+                logger.debug(f"    _mental_health: condition_response is a list: {condition_keys}")
             elif isinstance(condition_response, str):
                 # Fallback: try to parse as JSON array if it wasn't coerced upstream
                 condition_str = condition_response.strip()
@@ -558,30 +562,30 @@ class HealthFactorScorer:
                     try:
                         import json
                         condition_keys = json.loads(condition_str)
-                        print(f"    _mental_health: fallback parsed JSON string to list: {condition_keys}")
+                        logger.debug(f"    _mental_health: fallback parsed JSON string to list: {condition_keys}")
                     except json.JSONDecodeError as e:
                         # Try to convert single string value to int
                         try:
                             condition_keys = [int(condition_str)]
-                            print(f"    _mental_health: converted string to single-item list: {condition_keys}")
+                            logger.debug(f"    _mental_health: converted string to single-item list: {condition_keys}")
                         except (ValueError, TypeError) as e2:
-                            print(f"    _mental_health: failed to parse '{condition_response}': {e}, {e2}, returning 0.0")
+                            logger.debug(f"    _mental_health: failed to parse '{condition_response}': {e}, {e2}, returning 0.0")
                             return 0.0
                 else:
                     # Single string numeric value
                     try:
                         condition_keys = [int(condition_str)]
-                        print(f"    _mental_health: converted string to single-item list: {condition_keys}")
+                        logger.debug(f"    _mental_health: converted string to single-item list: {condition_keys}")
                     except (ValueError, TypeError) as e:
-                        print(f"    _mental_health: failed to convert '{condition_response}' to int: {e}, returning 0.0")
+                        logger.debug(f"    _mental_health: failed to convert '{condition_response}' to int: {e}, returning 0.0")
                         return 0.0
             else:
                 # Single numeric value
                 try:
                     condition_keys = [int(condition_response)]
-                    print(f"    _mental_health: converted to single-item list: {condition_keys}")
+                    logger.debug(f"    _mental_health: converted to single-item list: {condition_keys}")
                 except (ValueError, TypeError) as e:
-                    print(f"    _mental_health: failed to convert '{condition_response}' to int: {e}, returning 0.0")
+                    logger.debug(f"    _mental_health: failed to convert '{condition_response}' to int: {e}, returning 0.0")
                     return 0.0
         
         # Calculate total prevalence * severity
@@ -602,33 +606,33 @@ class HealthFactorScorer:
         ungrouped_conditions = []  # Conditions that don't fit a family OR are 'mental_health_other' (no prevalence scoring)
         
         total_prevalence_severity = 0.0
-        print(f"    _mental_health: processing {len(condition_keys)} condition key(s)")
+        logger.debug(f"    _mental_health: processing {len(condition_keys)} condition key(s)")
         
         for idx, condition_key in enumerate(condition_keys):
-            print(f"      condition #{idx+1}: key = {condition_key}")
+            logger.debug(f"      condition #{idx+1}: key = {condition_key}")
             try:
                 condition_key = int(condition_key)
             except (ValueError, TypeError) as e:
-                print(f"      condition #{idx+1}: failed to convert to int: {e}, skipping")
+                logger.debug(f"      condition #{idx+1}: failed to convert to int: {e}, skipping")
                 continue
             
             # Look up prevalence and severity for this condition + gender
             condition_data = self.mental_health_lookup.get(condition_key, [])
-            print(f"      condition #{idx+1}: lookup returned {len(condition_data)} entries")
+            logger.debug(f"      condition #{idx+1}: lookup returned {len(condition_data)} entries")
             
             # Debug: Show the condition name from lookup
             if condition_data:
                 condition_name = condition_data[0].get("condition_name", "Unknown")
-                print(f"      🔍 DEBUG: condition_key={condition_key} → condition_name='{condition_name}'")
+                logger.debug(f"      🔍 DEBUG: condition_key={condition_key} → condition_name='{condition_name}'")
             else:
-                print(f"      ⚠️  DEBUG: condition_key={condition_key} → NOT FOUND in lookup table")
+                logger.warning(f"      ⚠️  DEBUG: condition_key={condition_key} → NOT FOUND in lookup table")
             
             found_match = False
             for entry in condition_data:
                 entry_gender = entry.get("gender")
                 condition_name = entry.get("condition_name", "Unknown")
                 condition_category = entry.get("condition_category", "").lower()
-                print(f"        checking entry: name='{condition_name}', gender='{entry_gender}', category='{condition_category}' (looking for '{gender}')")
+                logger.debug(f"        checking entry: name='{condition_name}', gender='{entry_gender}', category='{condition_category}' (looking for '{gender}')")
                 if entry_gender == gender:
                     prevalence = float(entry.get("prevalence", 0))
                     severity = float(entry.get("severity", 0))
@@ -644,23 +648,23 @@ class HealthFactorScorer:
                         if assigned_family not in family_conditions:
                             family_conditions[assigned_family] = []
                         family_conditions[assigned_family].append((condition_key, prevalence, severity, condition_category))
-                        print(f"        ✅ MATCH! '{condition_name}' → prevalence={prevalence}, severity={severity}, family='{assigned_family}'")
+                        logger.debug(f"        ✅ MATCH! '{condition_name}' → prevalence={prevalence}, severity={severity}, family='{assigned_family}'")
                     else:
                         ungrouped_conditions.append((condition_key, prevalence, severity, condition_category))
-                        print(f"        ✅ MATCH! '{condition_name}' → prevalence={prevalence}, severity={severity}, ungrouped")
+                        logger.debug(f"        ✅ MATCH! '{condition_name}' → prevalence={prevalence}, severity={severity}, ungrouped")
                     
                     found_match = True
                     break  # Use first gender match
             
             if not found_match:
-                print(f"      condition #{idx+1}: no gender match found")
+                logger.debug(f"      condition #{idx+1}: no gender match found")
         
         # Score each family (take max prevalence*severity, optionally multiply if multiple conditions)
         for family_name, conditions in family_conditions.items():
             if len(conditions) == 1:
                 _, prevalence, severity, category = conditions[0]
                 contribution = prevalence * severity
-                print(f"      Family '{family_name}': 1 condition ('{category}'), contribution={contribution}")
+                logger.debug(f"      Family '{family_name}': 1 condition ('{category}'), contribution={contribution}")
                 total_prevalence_severity += contribution
             else:
                 # Multiple related conditions - use max, optionally multiply by complexity factor
@@ -669,31 +673,31 @@ class HealthFactorScorer:
                 complexity_multiplier = min(complexity_multiplier, 1.5)  # Cap at 1.5x
                 contribution = max_contribution * complexity_multiplier
                 condition_categories = [cat for _, _, _, cat in conditions]
-                print(f"      Family '{family_name}': {len(conditions)} conditions {condition_categories}")
-                print(f"        max_contribution={max_contribution}, complexity_multiplier={complexity_multiplier:.2f}, final={contribution}")
+                logger.debug(f"      Family '{family_name}': {len(conditions)} conditions {condition_categories}")
+                logger.debug(f"        max_contribution={max_contribution}, complexity_multiplier={complexity_multiplier:.2f}, final={contribution}")
                 total_prevalence_severity += contribution
         
         # Score ungrouped conditions normally
         for condition_key, prevalence, severity, category in ungrouped_conditions:
             contribution = prevalence * severity
-            print(f"      Ungrouped condition '{category}': contribution={contribution}")
+            logger.debug(f"      Ungrouped condition '{category}': contribution={contribution}")
             total_prevalence_severity += contribution
         
-        print(f"    _mental_health: total_prevalence_severity = {total_prevalence_severity}")
+        logger.debug(f"    _mental_health: total_prevalence_severity = {total_prevalence_severity}")
         
         # Get perceived health rating (q42): range 1-5
         perceived_health = self._get_response(responses, "perceivedhealth", 1)
-        print(f"    _mental_health: perceived_health (raw) = {perceived_health}")
+        logger.debug(f"    _mental_health: perceived_health (raw) = {perceived_health}")
         
         try:
             perceived_health_value = float(perceived_health)
         except (ValueError, TypeError) as e:
-            print(f"    _mental_health: failed to convert perceived_health to float: {e}, using 1.0")
+            logger.debug(f"    _mental_health: failed to convert perceived_health to float: {e}, using 1.0")
             perceived_health_value = 1.0
         
         # Clamp to valid range 1-5
         perceived_health_value = max(1.0, min(5.0, perceived_health_value))
-        print(f"    _mental_health: perceived_health_value (clamped) = {perceived_health_value}")
+        logger.debug(f"    _mental_health: perceived_health_value (clamped) = {perceived_health_value}")
         
         # Formula breakdown:
         # 1. Sum all (prevalence * severity) → total_prevalence_severity
@@ -709,10 +713,10 @@ class HealthFactorScorer:
         base_score = step4
         mental_health_score = base_score * score_multiplier
         
-        print(f"    _mental_health: step1 (sum of prev*sev) = {step1}")
-        print(f"    _mental_health: step2 (sum * 10) = {step2}")
-        print(f"    _mental_health: step3 (10 - step2) = {step3}")
-        print(f"    _mental_health: step4 (step3 * perceived/5) = {step4}")
-        print(f"    _mental_health: base_score = {base_score}")
-        print(f"    _mental_health: final score = {mental_health_score} (base * {score_multiplier})")
+        logger.debug(f"    _mental_health: step1 (sum of prev*sev) = {step1}")
+        logger.debug(f"    _mental_health: step2 (sum * 10) = {step2}")
+        logger.debug(f"    _mental_health: step3 (10 - step2) = {step3}")
+        logger.debug(f"    _mental_health: step4 (step3 * perceived/5) = {step4}")
+        logger.debug(f"    _mental_health: base_score = {base_score}")
+        logger.debug(f"    _mental_health: final score = {mental_health_score} (base * {score_multiplier})")
         return mental_health_score

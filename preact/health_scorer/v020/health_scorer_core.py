@@ -1,370 +1,251 @@
-from typing import Dict, Any, Optional
+"""
+Health Scorer Core - v0.2.0 (Database-Free)
+
+Pure computational functions for health scoring with no database dependencies.
+This module is designed for open-source use and can be called directly with survey data.
+
+Key features:
+- Risk factor R ∈ [0, 1] (normalized risk burden)
+- Health factor H ∈ [0, 1] (normalized wellness assets)
+- Comorbidity factor C ∈ [0, 1] (normalized Charlson Index)
+- Geometry separation: α, β, γ parameters control model shape independently
+
+Model: H(age) = -α·R·age² + β·H·age + γ·C
+Where:
+- a = -α·R  (curvature coefficient, negative for parabola opening downward)
+- b = β·H   (linear coefficient, positive for growth)
+- c = γ·C   (intercept, represents comorbidity burden)
+- α, β, γ are geometry parameters (separate from measurement)
+"""
+
+from typing import Any, Dict, Optional
+import warnings
+import logging
 import math
 
-def calculate_health_score(
-    age: int,
-    health_factor: float,
-    risk_factor: float,
-    comorbidity_factor: float,
-    age_factor_params: Optional[Dict[str, float]] = None
-) -> Dict[str, float]:
+from .risk_factor import RiskFactorScorer
+from .health_factor import HealthFactorScorer
+from .comorbidity_factor import ComorbidityFactorScorer
+
+
+def compute_health_score_from_data(
+    survey_data: Dict[str, Any],
+    lookup_tables: Dict[str, Any],
+    alpha: float = 0.001,
+    beta: float = 10.0,
+    gamma: float = 0.0
+) -> Dict[str, Any]:
     """
-    Calculate comprehensive normalized health score using redesigned v0.2.0 formula.
+    Compute health score from survey data without database dependencies.
     
-    This is a pure function (database-free) that implements the core scoring logic.
+    This is the core open-source function that performs pure computation.
+    All required lookup tables must be provided as parameters.
     
     Args:
-        age: Current age in years
-        health_factor: H ∈ [0,1] where 1 = optimal health assets
-        risk_factor: R ∈ [0,1] where 1 = maximum risk burden
-        comorbidity_factor: C ∈ [0,1] where 1 = maximum comorbidity burden
-        age_factor_params: Optional dict with keys 'a', 'h', 'k' to override age factor
-    
+        survey_data: Structured survey response data with keys:
+            - age_days: int
+            - health: dict with health-related responses
+            - risk: dict with risk-related responses
+            - comorbidity: dict with conditions and medications
+            - family_condition_keys: list of family history condition keys
+            - sex_country: dict with biological sex and country
+        lookup_tables: Dict containing all required lookup data:
+            - question_map: Question ID to scoring role mapping
+            - question_options: Valid response options per question
+            - mental_health_lookup: Mental health scoring factors
+            - risk_lookup: Risk factor scoring weights
+            - determinant_weights: Social determinant weights
+            - condition_weights: Condition severity weights
+            - condition_name_to_key: Condition name to key mapping
+            - condition_metadata: Condition metadata
+            - family_history: Family history data (optional)
+        alpha: Geometry parameter for risk curvature (default: 0.001)
+        beta: Geometry parameter for health trajectory (default: 10.0)
+        gamma: Geometry parameter for comorbidity intercept (default: 0.0)
+        
     Returns:
         Dict with:
-            - health_score: S ∈ [0,1] final comprehensive score
-            - age_factor: A ∈ [0,1] age-related decline
-            - vertex_h: h (peak age)
-            - vertex_k: k (peak score without age factor)
-            - coefficient_a: a (parabola curvature)
-    
-    Formula:
-    ========
-    
-    S = A · (H - R - C)
-    
-    Where:
-    - S = health score ∈ [0,1]
-    - A = age factor ∈ [0,1] (parabola representing age-related decline)
-    - H = health factor ∈ [0,1] (normalized from 0-70 scale)
-    - R = risk factor ∈ [0,1] (normalized risk burden)
-    - C = comorbidity factor ∈ [0,1] (normalized Charlson index)
-    
-    Age Factor (parabola in vertex form):
-    A(age) = a(age - h)^2 + k
-    
-    Where:
-    - (h, k) = vertex coordinates (peak age, peak multiplier)
-    - Default: h = 30, k = 1.0 (peak health at age 30)
-    - a = -k / (100 - h)^2 = -1/(70^2) ≈ -0.000204
-    - Ensures A(100) ≈ 0 (complete decline at age 100)
-    - Age factor is clamped to [0,1]
-    
-    Normalization:
-    =============
-    
-    Health factor: H = (health_factor_raw / 70)
-    - health_factor_raw is sum of 7 components on 0-10 scale each
-    - Max raw score = 70, normalized to [0,1]
-    
-    Risk factor: R ∈ [0,1] directly (already normalized in risk scorer)
-    
-    Comorbidity: C ∈ [0,1] directly (already normalized in comorbidity scorer)
-    
-    Final score: S = max(0, min(1, A · (H - R - C)))
-    - Clamped to [0,1] to handle edge cases
-    """
-    print(f"\n=== DEBUG: calculate_health_score (v0.2.0) ===")
-    print(f"  age = {age}")
-    print(f"  health_factor (H) = {health_factor:.4f}")
-    print(f"  risk_factor (R) = {risk_factor:.4f}")
-    print(f"  comorbidity_factor (C) = {comorbidity_factor:.4f}")
-    
-    # Calculate age factor A(age) using parabola
-    if age_factor_params:
-        # Use custom parameters
-        a = age_factor_params['a']
-        h = age_factor_params['h']
-        k = age_factor_params['k']
-        print(f"  Using custom age factor params: a={a}, h={h}, k={k}")
-    else:
-        # Default parameters
-        h = 30.0  # Peak age
-        k = 1.0   # Peak multiplier (no age penalty at peak)
+        - H: Health factor ∈ [0, 1]
+        - R: Risk factor ∈ [0, 1]
+        - C: Comorbidity factor ∈ [0, 1]
+        - a, b, c: Model coefficients
+        - health_score: Final health score at current age
+        - peak_age: Age at which health score is maximized
+        - max_health: Maximum health score (at peak age)
+        - h_components: Health factor component breakdown
+        - r_components: Risk factor component breakdown
+        - c_components: Comorbidity factor component breakdown
+        - is_valid: Whether all validation checks passed
+        - validation_errors: List of validation error messages
         
-        # Calculate curvature to ensure A(100) ≈ 0
-        denominator = (100.0 - h) ** 2
-        a = -k / denominator
-        print(f"  Using default age factor params: h={h}, k={k}, a={a:.6f}")
-    
-    # Calculate age factor: A(age) = a(age - h)^2 + k
-    age_factor_raw = a * ((age - h) ** 2) + k
-    
-    # Clamp to [0, 1]
-    age_factor = max(0.0, min(1.0, age_factor_raw))
-    
-    print(f"  Age factor (A) = {age_factor:.4f} (raw={age_factor_raw:.4f})")
-    
-    # Calculate base score before age adjustment
-    base_score = health_factor - risk_factor - comorbidity_factor
-    print(f"  Base score (H - R - C) = {base_score:.4f}")
-    
-    # Apply age factor
-    health_score_raw = age_factor * base_score
-    
-    # Clamp to [0, 1]
-    health_score = max(0.0, min(1.0, health_score_raw))
-    
-    print(f"  Health score (S) = {health_score:.4f} (raw={health_score_raw:.4f})")
-    
-    return {
-        'health_score': health_score,
-        'age_factor': age_factor,
-        'vertex_h': h,
-        'vertex_k': k,
-        'coefficient_a': a,
-        'base_score': base_score,  # Include for debugging
-    }
-
-
-def calculate_age_factor(age: int, h: float = 30.0, k: float = 1.0) -> float:
+    Example:
+        >>> survey_data = {
+        ...     "age_days": 10950,  # 30 years
+        ...     "health": {"exercise": 5, "diet": "balanced"},
+        ...     "risk": {"smoking": "never", "alcohol": "moderate"},
+        ...     "comorbidity": {"conditions": [], "medications": []},
+        ...     "family_condition_keys": [],
+        ...     "sex_country": {"sex": "female", "country": "USA"}
+        ... }
+        >>> lookup_tables = load_lookup_tables()  # From database or files
+        >>> result = compute_health_score_from_data(survey_data, lookup_tables)
+        >>> print(f"Health Score: {result['health_score']:.2f}")
     """
-    Calculate age factor A(age) using parabola in vertex form.
+    logger = logging.getLogger(__name__)
     
-    Args:
-        age: Current age in years
-        h: Peak age (vertex x-coordinate), default 30
-        k: Peak multiplier (vertex y-coordinate), default 1.0
-    
-    Returns:
-        A ∈ [0,1] age multiplier
-    
-    Formula:
-        A(age) = a(age - h)^2 + k
-        where a = -k / (100 - h)^2
-    """
-    # Calculate curvature to ensure A(100) ≈ 0
-    denominator = (100.0 - h) ** 2
-    if denominator == 0:
-        # Edge case: peak age is 100
-        a = -0.01
-    else:
-        a = -k / denominator
-    
-    # Calculate age factor
-    age_factor_raw = a * ((age - h) ** 2) + k
-    
-    # Clamp to [0, 1]
-    age_factor = max(0.0, min(1.0, age_factor_raw))
-    
-    return age_factor
-
-
-def normalize_health_factor(health_factor_raw: float, max_score: float = 70.0) -> float:
-    """
-    Normalize health factor from raw scale to [0,1].
-    
-    Args:
-        health_factor_raw: Raw health factor (sum of 7 components, each 0-10)
-        max_score: Maximum possible raw score, default 70
-    
-    Returns:
-        H ∈ [0,1]
-    """
-    return max(0.0, min(1.0, health_factor_raw / max_score))
-
-
-def project_health_trajectory(
-    current_age: int,
-    health_factor: float,
-    risk_factor: float,
-    comorbidity_factor: float,
-    start_age: int = 0,
-    end_age: int = 100,
-    step: int = 5
-) -> list:
-    """
-    Project health score trajectory from start_age to end_age.
-    
-    Useful for visualizing how health score changes with age given current factors.
-    
-    Args:
-        current_age: Current age
-        health_factor: H ∈ [0,1]
-        risk_factor: R ∈ [0,1]
-        comorbidity_factor: C ∈ [0,1]
-        start_age: Starting age for projection, default 0
-        end_age: Ending age for projection, default 100
-        step: Age increment, default 5
-    
-    Returns:
-        List of dicts with keys: age, health_score, age_factor
-    """
-    trajectory = []
-    
-    for age in range(start_age, end_age + 1, step):
-        result = calculate_health_score(
-            age=age,
-            health_factor=health_factor,
-            risk_factor=risk_factor,
-            comorbidity_factor=comorbidity_factor
+    try:
+        # Extract age
+        age_days = survey_data.get('age_days')
+        if age_days is None:
+            raise ValueError("survey_data must contain 'age_days'")
+        age_years = age_days / 365.0
+        
+        # Extract lookup tables
+        question_map = lookup_tables.get('question_map', {})
+        question_options = lookup_tables.get('question_options', {})
+        mental_health_lookup = lookup_tables.get('mental_health_lookup', {})
+        risk_lookup = lookup_tables.get('risk_lookup', {})
+        condition_weights = lookup_tables.get('condition_weights', {})
+        condition_name_to_key = lookup_tables.get('condition_name_to_key', {})
+        condition_metadata = lookup_tables.get('condition_metadata', {})
+        family_history = lookup_tables.get('family_history', {})
+        
+        # Initialize redesigned factor scorers
+        health_scorer = HealthFactorScorer(question_map, question_options, mental_health_lookup)
+        risk_scorer = RiskFactorScorer(question_map, question_options, risk_lookup, condition_metadata)
+        comorbidity_scorer = ComorbidityFactorScorer(
+            question_map, question_options, condition_weights,
+            condition_name_to_key, condition_metadata, family_history
         )
         
-        trajectory.append({
-            'age': age,
-            'health_score': result['health_score'],
-            'age_factor': result['age_factor']
-        })
-    
-    return trajectory
-
-
-def calculate_health_age(
-    chronological_age: int,
-    health_score: float,
-    reference_health_factor: float = 0.7,
-    reference_risk_factor: float = 0.2,
-    reference_comorbidity_factor: float = 0.1
-) -> float:
-    """
-    Calculate "health age" - the age at which a person with reference factors
-    would have the same health score.
-    
-    This gives an intuitive measure: "Your health age is X" means your health score
-    matches that of an average X-year-old.
-    
-    Args:
-        chronological_age: Actual age in years
-        health_score: Current health score S ∈ [0,1]
-        reference_health_factor: H for average person, default 0.7
-        reference_risk_factor: R for average person, default 0.2
-        reference_comorbidity_factor: C for average person, default 0.1
-    
-    Returns:
-        Health age (may be < or > chronological age)
-    
-    Algorithm:
-        1. Calculate base score for reference person: base = H - R - C
-        2. Solve for age where A(age) * base = health_score
-        3. A(age) = health_score / base
-        4. Invert parabola: age = h ± sqrt((A - k) / a)
-    """
-    # Calculate reference base score
-    base_score = reference_health_factor - reference_risk_factor - reference_comorbidity_factor
-    
-    if base_score <= 0:
-        # Invalid reference factors
-        return chronological_age
-    
-    # Calculate required age factor
-    required_age_factor = health_score / base_score
-    
-    # Clamp to [0, 1]
-    required_age_factor = max(0.0, min(1.0, required_age_factor))
-    
-    # Parabola parameters (default)
-    h = 30.0
-    k = 1.0
-    a = -k / ((100.0 - h) ** 2)
-    
-    # Solve A(age) = required_age_factor for age
-    # a(age - h)^2 + k = required_age_factor
-    # (age - h)^2 = (required_age_factor - k) / a
-    # age = h ± sqrt((required_age_factor - k) / a)
-    
-    discriminant = (required_age_factor - k) / a
-    
-    if discriminant < 0:
-        # No real solution (required age factor > k)
-        # This means health score is better than reference at peak age
-        return h  # Return peak age as health age
-    
-    # Take the positive root (age > h for declining health)
-    age_offset = math.sqrt(discriminant)
-    
-    # Choose the root based on whether we're before or after peak
-    if chronological_age < h:
-        # Before peak - use negative offset
-        health_age = h - age_offset
-    else:
-        # After peak - use positive offset
-        health_age = h + age_offset
-    
-    # Clamp to reasonable range [0, 120]
-    health_age = max(0.0, min(120.0, health_age))
-    
-    return health_age
-
-
-def calculate_health_delta(
-    chronological_age: int,
-    health_score: float,
-    reference_health_factor: float = 0.7,
-    reference_risk_factor: float = 0.2,
-    reference_comorbidity_factor: float = 0.1
-) -> float:
-    """
-    Calculate health age delta (health age - chronological age).
-    
-    Positive delta means your health is worse than average for your age.
-    Negative delta means your health is better than average for your age.
-    
-    Args:
-        chronological_age: Actual age in years
-        health_score: Current health score S ∈ [0,1]
-        reference_health_factor: H for average person, default 0.7
-        reference_risk_factor: R for average person, default 0.2
-        reference_comorbidity_factor: C for average person, default 0.1
-    
-    Returns:
-        Health age delta in years
-    """
-    health_age = calculate_health_age(
-        chronological_age,
-        health_score,
-        reference_health_factor,
-        reference_risk_factor,
-        reference_comorbidity_factor
-    )
-    
-    return health_age - chronological_age
-
-
-# Helper functions for interpretation
-
-def categorize_health_score(health_score: float) -> str:
-    """
-    Categorize health score into qualitative bands.
-    
-    Args:
-        health_score: S ∈ [0,1]
-    
-    Returns:
-        Category string
-    """
-    if health_score >= 0.8:
-        return "Excellent"
-    elif health_score >= 0.6:
-        return "Good"
-    elif health_score >= 0.4:
-        return "Fair"
-    elif health_score >= 0.2:
-        return "Poor"
-    else:
-        return "Very Poor"
-
-
-def interpret_health_delta(health_delta: float) -> str:
-    """
-    Interpret health age delta.
-    
-    Args:
-        health_delta: Health age - chronological age
-    
-    Returns:
-        Interpretation string
-    """
-    if health_delta <= -10:
-        return "Significantly younger than chronological age"
-    elif health_delta <= -5:
-        return "Moderately younger than chronological age"
-    elif health_delta < -1:
-        return "Slightly younger than chronological age"
-    elif health_delta <= 1:
-        return "Approximately matches chronological age"
-    elif health_delta < 5:
-        return "Slightly older than chronological age"
-    elif health_delta < 10:
-        return "Moderately older than chronological age"
-    else:
-        return "Significantly older than chronological age"
+        # Calculate factors
+        try:
+            C, c_components = comorbidity_scorer.score(survey_data)
+            personal_condition_keys = survey_data.get('comorbidity', {}).get('conditions', [])
+            family_condition_keys = survey_data.get('family_condition_keys', [])
+            
+            H, exercise_score, nutrition_score, exercise_data, h_components = health_scorer.score(survey_data)
+            R, r_components = risk_scorer.score(survey_data, exercise_score, nutrition_score, exercise_data)
+        except Exception as e:
+            logger.error(f"Error calculating health factors: {str(e)}")
+            raise ValueError(f"Failed to calculate health factors: {str(e)}") from e
+        
+        # Validation: Verify all factors are in [0, 1]
+        validation_errors = []
+        is_valid = True
+        
+        if not (0 <= H <= 1):
+            error_msg = f"Health factor H = {H:.4f} is outside valid range [0, 1]"
+            warnings.warn(error_msg)
+            validation_errors.append(error_msg)
+            is_valid = False
+        
+        if not (0 <= R <= 1):
+            error_msg = f"Risk factor R = {R:.4f} is outside valid range [0, 1]"
+            warnings.warn(error_msg)
+            validation_errors.append(error_msg)
+            is_valid = False
+        
+        if not (0 <= C <= 1):
+            error_msg = f"Comorbidity factor C = {C:.4f} is outside valid range [0, 1]"
+            warnings.warn(error_msg)
+            validation_errors.append(error_msg)
+            is_valid = False
+        
+        # Calculate model coefficients
+        a = -alpha * R  # Negative for parabola opening downward
+        b = beta * H    # Positive for health growth
+        c = gamma * C   # Comorbidity burden at intercept
+        
+        # Calculate peak age (vertex of parabola)
+        if abs(a) < 0.0001:
+            peak_age = float('inf')
+            max_health = float('inf')
+        else:
+            peak_age = -b / (2 * a)
+            max_health = a * peak_age**2 + b * peak_age + c
+            
+            # Warn if peak age is outside plausible range
+            if peak_age < 0 or peak_age > 120:
+                error_msg = f"Peak age {peak_age:.2f} is outside plausible range [0, 120]"
+                warnings.warn(error_msg)
+                validation_errors.append(error_msg)
+                is_valid = False
+        
+        # Calculate current health score
+        health_score = a * age_years**2 + b * age_years + c
+        
+        if health_score < 0:
+            error_msg = f"Negative health score: {health_score:.2f}"
+            validation_errors.append(error_msg)
+            is_valid = False
+        
+        # Calculate discriminant and roots
+        discriminant = None
+        root1 = None
+        root2 = None
+        
+        if abs(a) >= 0.0001:
+            discriminant = b**2 - 4*a*c
+            if discriminant >= 0:
+                sqrt_disc = math.sqrt(discriminant)
+                root1 = (-b - sqrt_disc) / (2*a)
+                root2 = (-b + sqrt_disc) / (2*a)
+            else:
+                error_msg = f"Negative discriminant: {discriminant:.6f}"
+                validation_errors.append(error_msg)
+                is_valid = False
+        
+        # Return comprehensive results
+        result = {
+            # Raw factors (bounded [0,1])
+            "H": H,
+            "R": R,
+            "C": C,
+            
+            # Model coefficients
+            "a": a,  # -α·R
+            "b": b,  # β·H
+            "c": c,  # γ·C
+            
+            # Geometry parameters (for reference)
+            "alpha": alpha,
+            "beta": beta,
+            "gamma": gamma,
+            
+            # Health scores
+            "health_score": health_score,
+            "peak_age": peak_age if peak_age != float('inf') else None,
+            "max_health": max_health if max_health != float('inf') else None,
+            
+            # Parabola properties
+            "discriminant": discriminant,
+            "root_1": root1,
+            "root_2": root2,
+            
+            # Component breakdowns (for detailed analysis)
+            "h_components": h_components,
+            "r_components": r_components,
+            "c_components": c_components,
+            "personal_condition_keys": personal_condition_keys,
+            "family_condition_keys": family_condition_keys,
+            
+            # Validation
+            "is_valid": is_valid,
+            "validation_errors": validation_errors if validation_errors else None,
+            
+            # Metadata
+            "age_years": age_years,
+            "age_days": age_days,
+            
+            # Legacy compatibility
+            "health_factor": b,
+            "risk_factor": a,
+            "comorbid_factor": c,
+        }
+        
+        return result
+        
+    except Exception as e:
+        logger.error(f"Unexpected error in compute_health_score_from_data: {str(e)}")
+        raise

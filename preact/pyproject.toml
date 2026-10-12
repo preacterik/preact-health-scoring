@@ -1,0 +1,25 @@
+[project]
+name = "preact_health_score"
+version = "0.1.0"
+description = "Total health, evidence-based, risk scoring to understand your current health"
+authors = [{name = "Erik Renz", email = "erik@preacthealth.com"}]
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.8"
+dependencies = [
+    "pandas",
+    "numpy",
+    "python-dateutil",
+    "psycopg2-binary",  # if including db.py
+    "python-dotenv",    # if using .env
+    "thefuzz"           # fuzzy string matching used in health_factor
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project.optional-dependencies]
+# Optional extra for faster fuzzy matching (C extension). Install with:
+# `pip install .[performance]`
+performance = ["python-Levenshtein"]

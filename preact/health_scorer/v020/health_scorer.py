@@ -1,261 +1,219 @@
-from typing import Dict, Any, Optional
-from .health_scorer_core import (
-    calculate_health_score,
-    normalize_health_factor,
-    project_health_trajectory,
-    calculate_health_age,
-    calculate_health_delta,
-    categorize_health_score,
-    interpret_health_delta
-)
+"""
+Health Scorer - v0.2.0 (Database Wrapper)
 
-class HealthScorer:
+This module provides database-integrated health scoring functions.
+It wraps the core computational functions with database I/O operations.
+
+For open-source/database-free usage, use health_scorer_core.py instead.
+
+Key improvements:
+- Risk factor R ∈ [0, 1] (normalized risk burden)
+- Health factor H ∈ [0, 1] (normalized wellness assets)
+- Comorbidity factor C ∈ [0, 1] (normalized Charlson Index)
+- Geometry separation: α, β, γ parameters control model shape independently
+- Function: compute_overall_health_score() (with DB I/O)
+- Legacy v0.1.0 preserved in ../v0.1.0/ folder
+
+Model: H(age) = -α·R·age² + β·H·age + γ·C
+Where:
+- a = -α·R  (curvature coefficient, negative for parabola opening downward)
+- b = β·H   (linear coefficient, positive for growth)
+- c = γ·C   (intercept, represents comorbidity burden)
+- α, β, γ are geometry parameters (separate from measurement)
+"""
+
+from typing import Any, Dict
+import logging
+from ..db import (
+    fetch_survey_responses,
+    fetch_age_days,
+    update_survey_scores,
+    fetch_family_history,
+    fetch_lookup_tables,
+    save_model_output,
+    save_latent_factors
+)
+from ..utils import build_survey_data
+from .health_scorer_core import compute_health_score_from_data
+
+
+def compute_overall_health_score(
+    survey_key: int, 
+    user_key: int,
+    alpha: float = 0.001,  # Geometry parameter for risk (controls parabola curvature)
+    beta: float = 10.0,    # Geometry parameter for health (controls linear growth)
+    gamma: float = 0.0,     # Geometry parameter for comorbidity (controls intercept)
+    is_production: bool = True,
+    write_to_db: bool = True
+) -> Dict[str, Any]:
     """
-    Main orchestrator for v0.2.0 health scoring using normalized formulas.
+    Compute overall health score using database integration (v0.2.0).
     
-    This is a wrapper around health_scorer_core.py that integrates with the database
-    and individual scorers.
+    This function:
+    1. Fetches survey data and lookup tables from database
+    2. Calls compute_health_score_from_data() for computation
+    3. Optionally writes results back to database
     
-    Combines:
-    - Health Factor: H ∈ [0,1] from HealthFactorScorer (normalized from 0-70 scale)
-    - Risk Factor: R ∈ [0,1] from RiskFactorScorer (normalized risk burden)
-    - Comorbidity Factor: C ∈ [0,1] from ComorbidityFactorScorer (normalized Charlson)
+    For database-free usage, call compute_health_score_from_data() directly.
     
-    Mathematical model:
-    ==================
-    
-    S = A · (H - R - C)
-    
+    Model: Health(age) = a·age² + b·age + c
     Where:
-    - S = health score ∈ [0,1]
-    - A = age factor ∈ [0,1] (parabola representing age-related decline)
-    - H = health factor ∈ [0,1]
-    - R = risk factor ∈ [0,1]
-    - C = comorbidity factor ∈ [0,1]
+    - a = -α·R (negative for parabola opening downward)
+    - b = β·H  (positive for growth trajectory)
+    - c = γ·C  (comorbidity burden at intercept)
     
-    See health_scorer_core.py for detailed formula documentation.
+    Args:
+        survey_key: Survey identifier
+        user_key: User identifier
+        alpha: Geometry parameter for risk curvature (default: 0.001)
+        beta: Geometry parameter for health trajectory (default: 10.0)
+        gamma: Geometry parameter for comorbidity intercept (default: 0.0)
+        is_production: If True, marks output as production (updates fact_survey via triggers)
+        write_to_db: If True, writes results to database (default: True)
+        
+    Returns:
+        Dict with:
+        - H: Health factor ∈ [0, 1]
+        - R: Risk factor ∈ [0, 1]
+        - C: Comorbidity factor ∈ [0, 1]
+        - a, b, c: Model coefficients
+        - health_score: Final health score at current age
+        - peak_age: Age at which health score is maximized
+        - max_health: Maximum health score (at peak age)
+        - _output_id: Model output ID for tracking (if write_to_db=True)
     """
+    logger = logging.getLogger(__name__)
     
-    # Maximum raw health factor score (7 components × 10 points each)
-    HEALTH_FACTOR_MAX = 70.0
-    
-    def __init__(
-        self,
-        health_factor_scorer,
-        risk_factor_scorer,
-        comorbidity_scorer
-    ):
-        self.health_factor_scorer = health_factor_scorer
-        self.risk_factor_scorer = risk_factor_scorer
-        self.comorbidity_scorer = comorbidity_scorer
-    
-    def score(self, survey_data: dict, age: int) -> dict:
-        """
-        Calculate comprehensive normalized health score.
+    try:
+        # Step 1: Fetch survey data from database
+        responses = fetch_survey_responses(survey_key, user_key)
+        age_days = fetch_age_days(survey_key, user_key)
+        survey_data = build_survey_data(responses, age_days)
+
+        # Step 2: Fetch lookup tables from database
+        lookup_tables = fetch_lookup_tables(fetch_family_history(survey_key, user_key))
         
-        Args:
-            survey_data: Survey data dict with keys: health, demographics, sex_country
-            age: Current age in years
-        
-        Returns:
-            Dict with:
-                - health_score: S ∈ [0,1] final comprehensive score
-                - health_score_category: Qualitative category (Excellent/Good/Fair/Poor/Very Poor)
-                - age_factor: A ∈ [0,1] age-related decline
-                - vertex_h: h (peak age)
-                - vertex_k: k (peak multiplier)
-                - coefficient_a: a (parabola curvature)
-                - health_factor_raw: Raw health factor (0-70 scale)
-                - health_factor_normalized: H ∈ [0,1]
-                - risk_factor: R ∈ [0,1]
-                - comorbidity_factor: C ∈ [0,1]
-                - exercise_score: Exercise component (0-10)
-                - nutrition_score: Nutrition component (0-10)
-                - health_age: Estimated biological age
-                - health_delta: Health age - chronological age
-                - health_delta_interpretation: Qualitative interpretation of delta
-        """
-        print(f"\n=== DEBUG: HealthScorer.score (v0.2.0, age={age}) ===")
-        
-        # Step 1: Score health factor (returns raw score on 0-70 scale)
-        health_factor_raw, exercise_score, nutrition_score, exercise_data = self.health_factor_scorer.score(survey_data)
-        print(f"Health Factor (raw): {health_factor_raw:.2f} / {self.HEALTH_FACTOR_MAX}")
-        print(f"  Exercise: {exercise_score:.2f}")
-        print(f"  Nutrition: {nutrition_score:.2f}")
-        
-        # Normalize to [0,1]
-        health_factor_normalized = normalize_health_factor(health_factor_raw, self.HEALTH_FACTOR_MAX)
-        print(f"Health Factor (normalized H): {health_factor_normalized:.4f}")
-        
-        # Step 2: Score risk factor (returns normalized R ∈ [0,1])
-        risk_factor = self.risk_factor_scorer.score(survey_data, exercise_data)
-        print(f"Risk Factor (R): {risk_factor:.4f}")
-        
-        # Step 3: Score comorbidity (returns normalized C ∈ [0,1])
-        comorbidity_factor, condition_keys = self.comorbidity_scorer.score(survey_data)
-        print(f"Comorbidity Factor (C): {comorbidity_factor:.4f}")
-        
-        # Store condition_keys in survey_data for use by health_factor scorer (immune system logic)
-        survey_data['personal_condition_keys'] = condition_keys
-        
-        # Step 4: Calculate comprehensive health score using core function
-        core_result = calculate_health_score(
-            age=age,
-            health_factor=health_factor_normalized,
-            risk_factor=risk_factor,
-            comorbidity_factor=comorbidity_factor
+        # Step 3: Call core computational function
+        result = compute_health_score_from_data(
+            survey_data=survey_data,
+            lookup_tables=lookup_tables,
+            alpha=alpha,
+            beta=beta,
+            gamma=gamma
         )
         
-        health_score = core_result['health_score']
-        age_factor = core_result['age_factor']
-        print(f"Health Score (S): {health_score:.4f}")
-        print(f"Age Factor (A): {age_factor:.4f}")
+        # Log detailed scoring breakdown for debugging
+        logger.debug("=" * 80)
+        logger.debug(f"HEALTH SCORE COMPUTATION - Survey: {survey_key}, User: {user_key}")
+        logger.debug("=" * 80)
+        logger.debug(f"Parameters: α={alpha:.4f}, β={beta:.4f}, γ={gamma:.4f}")
+        logger.debug(f"Age: {result['age_years']:.2f} years")
+        logger.debug(f"\nNormalized Factors (0-1 scale):")
+        logger.debug(f"  H (Health):      {result['H']:.4f}")
+        logger.debug(f"  R (Risk):        {result['R']:.4f}")
+        logger.debug(f"  C (Comorbidity): {result['C']:.4f}")
+        logger.debug(f"\nModel Coefficients:")
+        logger.debug(f"  a = -α·R = {result['a']:.6f}")
+        logger.debug(f"  b =  β·H = {result['b']:.6f}")
+        logger.debug(f"  c =  γ·C = {result['c']:.6f}")
+        logger.debug(f"\nHealth Score: {result['health_score']:.2f}")
+        logger.debug(f"Peak Age: {result['peak_age']:.2f} years" if result['peak_age'] else "Peak Age: N/A")
         
-        # Step 5: Calculate health age and delta
-        health_age = calculate_health_age(
-            chronological_age=age,
-            health_score=health_score
-        )
-        health_delta = health_age - age
-        print(f"Health Age: {health_age:.1f} years (delta: {health_delta:+.1f} years)")
+        # Log component breakdowns
+        for title, key in (
+            ("HEALTH COMPONENTS (higher = better)", 'h_components'),
+            ("RISK COMPONENTS (higher = worse)", 'r_components'),
+            ("COMORBIDITY COMPONENTS", 'c_components'),
+        ):
+            logger.debug(f"\n--- {title} ---")
+            for name, value in result[key].items():
+                if isinstance(value, (int, float)):
+                    logger.debug(f"  {name}: {value:.4f}")
+                else:
+                    logger.debug(f"  {name}: {value}")
+        logger.debug("=" * 80)
         
-        # Step 6: Categorize score
-        health_score_category = categorize_health_score(health_score)
-        health_delta_interpretation = interpret_health_delta(health_delta)
-        print(f"Category: {health_score_category}")
-        print(f"Delta interpretation: {health_delta_interpretation}")
+        H, R, C = result['H'], result['R'], result['C']
+        a, b, c = result['a'], result['b'], result['c']
+        health_score = result['health_score']
+        age_years = result['age_years']
         
-        return {
-            # Final scores
-            'health_score': health_score,
-            'health_score_category': health_score_category,
+        # Step 4: Optionally write results to database
+        output_id = None
+        
+        if write_to_db:
+            # Only production runs touch fact_survey; test runs (is_production=False)
+            # are kept in consumermodel.model_outputs for comparison
+            if is_production:
+                try:
+                    update_survey_scores(
+                        survey_key=survey_key,
+                        user_key=user_key,
+                        health_factor=b,  # Store coefficient b (= β·H)
+                        risk_factor=a,    # Store coefficient a (= -α·R)
+                        comorbid_factor=c,  # Store coefficient c (= γ·C)
+                        health_score=health_score,
+                    )
+                except Exception as e:
+                    logger.error(f"Error updating survey scores for survey_key={survey_key}, user_key={user_key}: {str(e)}")
+                    # Don't raise - allow model output to be saved even if survey update fails
             
-            # Age-related factors
-            'age_factor': age_factor,
-            'vertex_h': core_result['vertex_h'],
-            'vertex_k': core_result['vertex_k'],
-            'coefficient_a': core_result['coefficient_a'],
+            try:
+                # Save model output to consumermodel schema for tracking
+                output_id = save_model_output(
+                    version_name='v0.2.0',
+                    survey_key=survey_key,
+                    age_years=age_years,
+                    health_factor=H,  # Raw factor
+                    risk_factor=R,
+                    comorbidity_factor=C,
+                    health_factor_normalized=H,  # Already normalized in v0.2.0
+                    risk_factor_normalized=R,
+                    comorbidity_factor_normalized=C,
+                    a_coefficient=a,
+                    b_coefficient=b,
+                    c_coefficient=c,
+                    vertex_age=result['peak_age'],
+                    vertex_height=result['max_health'],
+                    discriminant=result['discriminant'],
+                    root_1=result['root_1'],
+                    root_2=result['root_2'],
+                    health_score=health_score,
+                    is_valid=result['is_valid'],
+                    validation_errors=result['validation_errors'],
+                    notes=f"v0.2.0 normalized factors. Geometry params: α={alpha}, β={beta}, γ={gamma}",
+                    is_production=is_production
+                )
+            except Exception as e:
+                logger.error(f"Error saving model output for survey_key={survey_key}: {str(e)}")
+                # Don't raise - continue even if model output save fails
             
-            # Component scores
-            'health_factor_raw': health_factor_raw,
-            'health_factor_normalized': health_factor_normalized,
-            'risk_factor': risk_factor,
-            'comorbidity_factor': comorbidity_factor,
-            
-            # Sub-components
-            'exercise_score': exercise_score,
-            'nutrition_score': nutrition_score,
-            
-            # Health age metrics
-            'health_age': health_age,
-            'health_delta': health_delta,
-            'health_delta_interpretation': health_delta_interpretation,
-            
-            # Debug info
-            'base_score': core_result.get('base_score', 0),
-        }
-    
-    def score_with_trajectory(
-        self,
-        survey_data: dict,
-        age: int,
-        start_age: int = 0,
-        end_age: int = 100,
-        step: int = 5
-    ) -> dict:
-        """
-        Calculate health score with projected trajectory.
+            try:
+                # Save latent factors for consumer insights
+                save_latent_factors(
+                    survey_key=survey_key,
+                    user_key=user_key,
+                    output_id=output_id,
+                    version_name='v0.2.0',
+                    age_days=age_days,
+                    age_years=age_years,
+                    h_components=result['h_components'],
+                    r_components=result['r_components'],
+                    c_components=result['c_components'],
+                    personal_condition_keys=result['personal_condition_keys'],
+                    family_condition_keys=result['family_condition_keys'],
+                    notes=f"Geometry params: α={alpha}, β={beta}, γ={gamma}"
+                )
+            except Exception as e:
+                logger.error(f"Error saving latent factors for survey_key={survey_key}: {str(e)}")
+                # Don't raise - continue even if latent factors save fails
         
-        This includes the standard score() result plus a projected trajectory
-        showing how health score would change with age given current factors.
-        
-        Args:
-            survey_data: Survey data dict
-            age: Current age
-            start_age: Starting age for projection, default 0
-            end_age: Ending age for projection, default 100
-            step: Age increment, default 5
-        
-        Returns:
-            Dict with all score() keys plus:
-                - trajectory: List of {age, health_score, age_factor} dicts
-        """
-        # Get standard score
-        result = self.score(survey_data, age)
-        
-        # Calculate trajectory
-        trajectory = project_health_trajectory(
-            current_age=age,
-            health_factor=result['health_factor_normalized'],
-            risk_factor=result['risk_factor'],
-            comorbidity_factor=result['comorbidity_factor'],
-            start_age=start_age,
-            end_age=end_age,
-            step=step
-        )
-        
-        result['trajectory'] = trajectory
+        # Add output_id to result if available
+        if output_id:
+            result['_output_id'] = output_id
         
         return result
-    
-    def compare_scenarios(
-        self,
-        survey_data: dict,
-        age: int,
-        scenarios: Dict[str, Dict[str, Any]]
-    ) -> Dict[str, dict]:
-        """
-        Compare health scores under different scenarios.
         
-        Useful for "what-if" analysis: "What if I quit smoking?", "What if I exercise more?"
-        
-        Args:
-            survey_data: Base survey data
-            age: Current age
-            scenarios: Dict mapping scenario name to modifications
-                Example: {
-                    "Current": {},
-                    "Quit Smoking": {"health": {12: "No, never smoked"}},
-                    "More Exercise": {"health": {37: "5", 38: "1"}}
-                }
-        
-        Returns:
-            Dict mapping scenario name to score result
-        """
-        results = {}
-        
-        for scenario_name, modifications in scenarios.items():
-            # Create modified survey data
-            modified_data = self._apply_modifications(survey_data, modifications)
-            
-            # Calculate score for this scenario
-            result = self.score(modified_data, age)
-            results[scenario_name] = result
-        
-        return results
-    
-    def _apply_modifications(
-        self,
-        survey_data: dict,
-        modifications: Dict[str, Dict[int, Any]]
-    ) -> dict:
-        """
-        Apply modifications to survey data for scenario analysis.
-        
-        Args:
-            survey_data: Original survey data
-            modifications: Dict with keys like "health", "demographics" mapping to
-                {question_key: new_value} dicts
-        
-        Returns:
-            Modified copy of survey data
-        """
-        import copy
-        modified = copy.deepcopy(survey_data)
-        
-        for section, updates in modifications.items():
-            if section not in modified:
-                modified[section] = {}
-            modified[section].update(updates)
-        
-        return modified
+    except Exception as e:
+        logger.error(f"Unexpected error in compute_overall_health_score: {str(e)}")
+        raise

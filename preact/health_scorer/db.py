@@ -5,14 +5,36 @@ import psycopg2.extras
 from psycopg2.extras import RealDictCursor
 from typing import List, Dict, Any, Tuple, Optional
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 # Connection
+class _ClosingConnection(psycopg2.extensions.connection):
+    """
+    A psycopg2 connection whose `with` block also closes it.
+
+    Plain psycopg2 only commits/rolls back on leaving `with conn:` and keeps the
+    connection open until it is garbage-collected. One score opens a dozen
+    connections, so close them deterministically on the shared droplet.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def get_connection():
+    """New connection from DB_* env vars; use as `with get_connection() as conn:`."""
     return psycopg2.connect(
         host=os.getenv("DB_HOST"),
         port=os.getenv("DB_PORT", "5432"),
         dbname=os.getenv("DB_NAME"),
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
+        connection_factory=_ClosingConnection,
     )
 
 # Validation
@@ -106,7 +128,7 @@ def fetch_risk_lookup():
     Load full WHO risk lookup table for scoring.
     Returns dict indexed by risk_id for O(1) lookup performance.
     """
-    print(f"\n=== DEBUG: fetch_risk_lookup ===")
+    logger.debug(f"\n=== DEBUG: fetch_risk_lookup ===")
     sql = """
     SELECT
         risk_id,
@@ -125,13 +147,13 @@ def fetch_risk_lookup():
         # Index by risk_id for fast primary key lookup
         risk_lookup = {row['risk_id']: row for row in rows}
         
-        print(f"Loaded {len(risk_lookup)} risk factor entries indexed by risk_id")
-        print(f"Sample risk_ids: {list(risk_lookup.keys())[:10]}")
+        logger.debug(f"Loaded {len(risk_lookup)} risk factor entries indexed by risk_id")
+        logger.debug(f"Sample risk_ids: {list(risk_lookup.keys())[:10]}")
         
         # Show some examples of risk factor mappings
         hbp_entries = [k for k in risk_lookup.keys() if k.startswith('HBP')]
         if hbp_entries:
-            print(f"Example HBP (Hypertension) risk_ids: {hbp_entries}")
+            logger.debug(f"Example HBP (Hypertension) risk_ids: {hbp_entries}")
         
         return risk_lookup
 
@@ -160,33 +182,33 @@ def fetch_social_determinant_weights() -> Dict[str, float]:
     GROUP BY mix.factor_name;
     """
     
-    print(f"\n=== DEBUG: fetch_social_determinant_weights ===")
+    logger.debug(f"\n=== DEBUG: fetch_social_determinant_weights ===")
     try:
         with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(sql)
             rows = cur.fetchall()
-            print(f"Query returned {len(rows)} rows")
+            logger.debug(f"Query returned {len(rows)} rows")
             
             if rows:
-                print(f"Raw query results:")
+                logger.debug(f"Raw query results:")
                 for row in rows:
                     factor_name = row["factor_name"]
                     total_weight = float(row["total_weight"])
-                    print(f"  - {factor_name}: {total_weight:.6f}")
+                    logger.debug(f"  - {factor_name}: {total_weight:.6f}")
                     # Highlight if weight is exactly 1.0 (might indicate issue)
                     if total_weight == 1.0:
-                        print(f"    ⚠️  WARNING: Weight is exactly 1.0 - verify this is intentional")
+                        logger.warning(f"    ⚠️  WARNING: Weight is exactly 1.0 - verify this is intentional")
             else:
-                print(f"⚠️  WARNING: Query returned 0 rows - tables may not exist or be empty")
-                print(f"   Tables needed: common.lookup_factor_determinant_mix, common.dim_social_determinants")
+                logger.warning(f"⚠️  WARNING: Query returned 0 rows - tables may not exist or be empty")
+                logger.debug(f"   Tables needed: common.lookup_factor_determinant_mix, common.dim_social_determinants")
             
             result = {row["factor_name"]: float(row["total_weight"]) for row in rows}
-            print(f"Returning: {result}")
+            logger.debug(f"Returning: {result}")
             return result
             
     except Exception as e:
-        print(f"⚠️  ERROR querying social determinant weights: {e}")
-        print(f"   This is expected if tables don't exist yet. Returning empty dict (weights will default to 1.0)")
+        logger.error(f"⚠️  ERROR querying social determinant weights: {e}")
+        logger.debug(f"   This is expected if tables don't exist yet. Returning empty dict (weights will default to 1.0)")
         return {}
 
 # Get question mapping
@@ -195,16 +217,13 @@ def fetch_question_mapping() -> Dict[str, int]:
     Returns: {"education": 12, "employment": 11, ...}
     Maps question_id to question_key (numeric)
     """
-    conn = get_connection()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("""
-        SELECT question_key, question_id
-        FROM survey.dim_survey_questions
-        WHERE is_active = true
-    """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT question_key, question_id
+            FROM survey.dim_survey_questions
+            WHERE is_active = true
+        """)
+        rows = cur.fetchall()
     
     # Build mapping: {"education": 12, "employment": 11, ...}
     return {row["question_id"]: row["question_key"] for row in rows}
@@ -225,27 +244,24 @@ def fetch_mental_health_factor_lookup() -> Dict[int, list]:
         ...
     }
     """
-    conn = get_connection()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("""
-        SELECT 
-            lm.mentalhealthcondition_key,
-            dh.condition_name,
-            dh.condition_category,
-            lm.gender,
-            lm.prevalence,
-            lm.severity
-        FROM survey.v_lookup_mental_health_factor lm
-        JOIN survey.v_dim_health_conditions dh 
-            ON lm.mentalhealthcondition_key = dh.condition_key
-        WHERE lm.is_active = true
-          AND (dh.condition_category LIKE 'mental_health%' 
-               OR dh.condition_category IN ('Anxiety disorders', 'Depression', 'Bipolar disorder', 'Eating disorders', 'Schizophrenia'))
-        ORDER BY lm.mentalhealthcondition_key, lm.gender
-    """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT 
+                lm.mentalhealthcondition_key,
+                dh.condition_name,
+                dh.condition_category,
+                lm.gender,
+                lm.prevalence,
+                lm.severity
+            FROM survey.v_lookup_mental_health_factor lm
+            JOIN survey.v_dim_health_conditions dh 
+                ON lm.mentalhealthcondition_key = dh.condition_key
+            WHERE lm.is_active = true
+              AND (dh.condition_category LIKE 'mental_health%' 
+                   OR dh.condition_category IN ('Anxiety disorders', 'Depression', 'Bipolar disorder', 'Eating disorders', 'Schizophrenia'))
+            ORDER BY lm.mentalhealthcondition_key, lm.gender
+        """)
+        rows = cur.fetchall()
     
     # Group by mentalhealthcondition_key
     mapping = {}
@@ -276,16 +292,13 @@ def fetch_question_response_options() -> Dict[str, Dict[str, Any]]:
         ...
       }
     """
-    conn = get_connection()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute("""
-        SELECT question_key, question_id, response
-        FROM survey.dim_survey_questions
-        WHERE is_active = true
-    """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("""
+            SELECT question_key, question_id, response
+            FROM survey.dim_survey_questions
+            WHERE is_active = true
+        """)
+        rows = cur.fetchall()
 
     mapping: Dict[str, Dict[str, Any]] = {}
     for r in rows:
@@ -312,7 +325,7 @@ def fetch_health_conditions() -> tuple[Dict[int, float], Dict[str, int], Dict[in
         - condition_metadata: Dict mapping condition_key to metadata:
           {2: {'environmental_risks': [...], 'has_genetic': True, 'family_weight': 0.1}, ...}
     """
-    print(f"\n=== DEBUG: fetch_health_conditions ===")
+    logger.debug(f"\n=== DEBUG: fetch_health_conditions ===")
     try:
         with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("""
@@ -332,7 +345,7 @@ def fetch_health_conditions() -> tuple[Dict[int, float], Dict[str, int], Dict[in
                 ORDER BY condition_key
             """)
             rows = cur.fetchall()
-            print(f"Fetched {len(rows)} health condition records from database")
+            logger.debug(f"Fetched {len(rows)} health condition records from database")
             
             weights = {}
             name_to_key = {}
@@ -358,23 +371,23 @@ def fetch_health_conditions() -> tuple[Dict[int, float], Dict[str, int], Dict[in
             charlson_conditions = {k: v for k, v in weights.items() if v > 0}
             genetic_conditions = {k: v for k, v in condition_metadata.items() if v['has_genetic']}
             risk_mapped_conditions = {k: v for k, v in condition_metadata.items() if v.get('risk_factor_mappings')}
-            print(f"  Total conditions: {len(weights)}")
-            print(f"  Conditions with Charlson weights: {len(charlson_conditions)}")
-            print(f"  Conditions with genetic component: {len(genetic_conditions)}")
-            print(f"  Conditions with WHO risk factor mappings: {len(risk_mapped_conditions)}")
-            print(f"  Name-to-key mappings: {len(name_to_key)}")
+            logger.debug(f"  Total conditions: {len(weights)}")
+            logger.debug(f"  Conditions with Charlson weights: {len(charlson_conditions)}")
+            logger.debug(f"  Conditions with genetic component: {len(genetic_conditions)}")
+            logger.debug(f"  Conditions with WHO risk factor mappings: {len(risk_mapped_conditions)}")
+            logger.debug(f"  Name-to-key mappings: {len(name_to_key)}")
             
             # Show which conditions map to risk factors
             if risk_mapped_conditions:
-                print(f"\n  Conditions with risk factor mappings:")
+                logger.debug(f"\n  Conditions with risk factor mappings:")
                 for key, meta in risk_mapped_conditions.items():
                     risk_ids = meta.get('risk_factor_mappings', [])
-                    print(f"    - {meta['name']} (key={key}): {risk_ids}")
+                    logger.debug(f"    - {meta['name']} (key={key}): {risk_ids}")
             
             return weights, name_to_key, condition_metadata
     except Exception as e:
-        print(f"⚠️  ERROR fetching health conditions: {e}")
-        print(f"   Returning empty dicts")
+        logger.error(f"⚠️  ERROR fetching health conditions: {e}")
+        logger.debug(f"   Returning empty dicts")
         return {}, {}, {}
 
 def fetch_family_history(
@@ -389,7 +402,7 @@ def fetch_family_history(
         Dict mapping condition_key to list of family members with that condition:
         {5: [{'member': 'Father', 'status': 'deceased', 'age_at_diagnosis': 65}, ...], ...}
     """
-    print(f"\n=== DEBUG: fetch_family_history ===")
+    logger.debug(f"\n=== DEBUG: fetch_family_history ===")
     try:
         with get_connection() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("""
@@ -409,7 +422,7 @@ def fetch_family_history(
                 ORDER BY fh.condition_key, df.familyhx_name
             """, (user_key, user_key, anonymous_id, anonymous_id, survey_key))
             rows = cur.fetchall()
-            print(f"Fetched {len(rows)} family history records")
+            logger.debug(f"Fetched {len(rows)} family history records")
             
             # Group by condition_key
             family_history = {}
@@ -427,9 +440,35 @@ def fetch_family_history(
             
             return family_history
     except Exception as e:
-        print(f"⚠️  ERROR fetching family history: {e}")
-        print(f"   Returning empty dict")
+        logger.error(f"⚠️  ERROR fetching family history: {e}")
+        logger.debug(f"   Returning empty dict")
         return {}
+
+def fetch_lookup_tables(family_history: Optional[Dict[int, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    """
+    Load the reference tables the v0.2.0 scorer needs, in the shape
+    compute_health_score_from_data() expects as `lookup_tables`.
+
+    family_history is per-user, so callers pass it in (from fetch_family_history
+    or the request body); everything else is shared reference data.
+    """
+    question_map = fetch_question_mapping()
+    question_options = fetch_question_response_options()
+    mental_health_lookup = fetch_mental_health_factor_lookup()
+    risk_lookup = fetch_risk_lookup()
+    determinant_weights = fetch_social_determinant_weights()
+    condition_weights, condition_name_to_key, condition_metadata = fetch_health_conditions()
+    return {
+        'question_map': question_map,
+        'question_options': question_options,
+        'mental_health_lookup': mental_health_lookup,
+        'risk_lookup': risk_lookup,
+        'determinant_weights': determinant_weights,
+        'condition_weights': condition_weights,
+        'condition_name_to_key': condition_name_to_key,
+        'condition_metadata': condition_metadata,
+        'family_history': family_history if family_history is not None else {},
+    }
 
 # Save factors and health score
 def save_survey_scores(
@@ -656,7 +695,7 @@ def get_active_model_version() -> Optional[str]:
             row = cur.fetchone()
             return row[0] if row else None
     except Exception as e:
-        print(f"⚠️  ERROR getting active model version: {e}")
+        logger.error(f"⚠️  ERROR getting active model version: {e}")
         return None
 
 def get_model_version_id(version_name: str) -> Optional[int]:
@@ -678,7 +717,7 @@ def get_model_version_id(version_name: str) -> Optional[int]:
             row = cur.fetchone()
             return row[0] if row else None
     except Exception as e:
-        print(f"⚠️  ERROR getting model version_id for {version_name}: {e}")
+        logger.error(f"⚠️  ERROR getting model version_id for {version_name}: {e}")
         return None
 
 def get_parameter_defaults(version_name: str) -> Optional[Dict[str, Any]]:
@@ -703,7 +742,7 @@ def get_parameter_defaults(version_name: str) -> Optional[Dict[str, Any]]:
                 return row[0]  # PostgreSQL returns JSONB as Python dict
             return None
     except Exception as e:
-        print(f"⚠️  ERROR getting parameter defaults for {version_name}: {e}")
+        logger.error(f"⚠️  ERROR getting parameter defaults for {version_name}: {e}")
         return None
 
 def get_active_parameter_set(version_id: int) -> Optional[int]:
@@ -730,7 +769,7 @@ def get_active_parameter_set(version_id: int) -> Optional[int]:
             row = cur.fetchone()
             return row[0] if row else None
     except Exception as e:
-        print(f"⚠️  ERROR getting active parameter set for version {version_id}: {e}")
+        logger.error(f"⚠️  ERROR getting active parameter set for version {version_id}: {e}")
         return None
 
 def save_model_output(
@@ -795,8 +834,8 @@ def save_model_output(
     try:
         version_id = get_model_version_id(version_name)
         if version_id is None:
-            print(f"⚠️  WARNING: Model version '{version_name}' not found in database")
-            print(f"   Skipping model output save. Please run migration 003_create_consumermodel_schema.sql")
+            logger.warning(f"⚠️  WARNING: Model version '{version_name}' not found in database")
+            logger.debug(f"   Skipping model output save. Please run migration 003_create_consumermodel_schema.sql")
             return None
         
         # If no parameter_id provided, try to get the production one
@@ -866,15 +905,15 @@ def save_model_output(
             conn.commit()
             
             status = "PRODUCTION" if is_production else "TEST"
-            print(f"✓ Saved {status} model output to consumermodel.model_outputs (output_id={output_id})")
+            logger.debug(f"✓ Saved {status} model output to consumermodel.model_outputs (output_id={output_id})")
             if is_production:
-                print(f"  → Triggers will update survey.fact_survey.active_model_output_id automatically")
+                logger.debug(f"  → Triggers will update survey.fact_survey.active_model_output_id automatically")
             
             return output_id
             
     except Exception as e:
-        print(f"⚠️  ERROR saving model output: {e}")
-        print(f"   This is expected if consumermodel schema hasn't been created yet")
+        logger.error(f"⚠️  ERROR saving model output: {e}")
+        logger.debug(f"   This is expected if consumermodel schema hasn't been created yet")
         return None
 
 def save_calibration_experiment(
@@ -922,7 +961,7 @@ def save_calibration_experiment(
     try:
         version_id = get_model_version_id(version_name)
         if version_id is None:
-            print(f"⚠️  WARNING: Model version '{version_name}' not found in database")
+            logger.warning(f"⚠️  WARNING: Model version '{version_name}' not found in database")
             return None
         
         from datetime import date
@@ -977,11 +1016,11 @@ def save_calibration_experiment(
             experiment_id = cur.fetchone()[0]
             conn.commit()
             
-            print(f"✓ Saved calibration experiment (experiment_id={experiment_id})")
+            logger.debug(f"✓ Saved calibration experiment (experiment_id={experiment_id})")
             return experiment_id
             
     except Exception as e:
-        print(f"⚠️  ERROR saving calibration experiment: {e}")
+        logger.error(f"⚠️  ERROR saving calibration experiment: {e}")
         return None
 
 def promote_model_output_to_production(output_id: int) -> bool:
@@ -1018,15 +1057,15 @@ def promote_model_output_to_production(output_id: int) -> bool:
             conn.commit()
             
             if result and result[0]:
-                print(f"✅ Promoted output_id={output_id} to production")
-                print(f"   → survey.fact_survey updated automatically via triggers")
+                logger.debug(f"✅ Promoted output_id={output_id} to production")
+                logger.debug(f"   → survey.fact_survey updated automatically via triggers")
                 return True
             else:
-                print(f"❌ Failed to promote output_id={output_id}")
+                logger.error(f"❌ Failed to promote output_id={output_id}")
                 return False
                 
     except Exception as e:
-        print(f"❌ ERROR promoting model output: {e}")
+        logger.error(f"❌ ERROR promoting model output: {e}")
         return False
 
 def check_model_data_integrity() -> List[Dict[str, Any]]:
@@ -1048,16 +1087,16 @@ def check_model_data_integrity() -> List[Dict[str, Any]]:
             issues = cur.fetchall()
             
             if issues:
-                print(f"⚠️  Found {len(issues)} data integrity issue(s):")
+                logger.warning(f"⚠️  Found {len(issues)} data integrity issue(s):")
                 for issue in issues:
-                    print(f"   [{issue['issue_type']}] survey_key={issue['survey_key']}: {issue['description']}")
+                    logger.debug(f"   [{issue['issue_type']}] survey_key={issue['survey_key']}: {issue['description']}")
             else:
-                print(f"✅ No data integrity issues found")
+                logger.debug(f"✅ No data integrity issues found")
             
             return [dict(issue) for issue in issues]
             
     except Exception as e:
-        print(f"❌ ERROR checking data integrity: {e}")
+        logger.error(f"❌ ERROR checking data integrity: {e}")
         return []
 
 
@@ -1130,7 +1169,7 @@ def save_latent_factors(
             # Get version_id
             version_id = get_model_version_id(version_name)
             if version_id is None:
-                print(f"❌ ERROR: Version {version_name} not found")
+                logger.error(f"❌ ERROR: Version {version_name} not found")
                 return None
             
             sql = """
@@ -1143,7 +1182,7 @@ def save_latent_factors(
                 h_physical_activity, h_physical_activity_frequency, h_physical_activity_amount,
                 h_sleep, h_sleep_hours, h_sleep_quality,
                 h_nutrition,
-                h_immune, h_immune_vaccination, h_immune_perceived,
+                h_immune, h_immune_vaccination, h_immune_allergy,
                 h_perceived_wellness,
                 h_mental_health,
                 h_total,
@@ -1192,7 +1231,7 @@ def save_latent_factors(
                 h_components.get('physical_activity'), h_components.get('physical_activity_frequency'), h_components.get('physical_activity_amount'),
                 h_components.get('sleep'), h_components.get('sleep_hours'), h_components.get('sleep_quality'),
                 h_components.get('nutrition'),
-                h_components.get('immune'), h_components.get('immune_vaccination'), h_components.get('immune_perceived'),
+                h_components.get('immune'), h_components.get('immune_vaccination'), h_components.get('immune_allergy'),
                 h_components.get('perceived_wellness'),
                 h_components.get('mental_health'),
                 h_components.get('total'),
@@ -1220,32 +1259,32 @@ def save_latent_factors(
                 notes
             )
             
-            print(f"  DEBUG: params length = {len(params)}")
+            logger.debug(f"  DEBUG: params length = {len(params)}")
             
             # Count placeholders in SQL
             placeholder_count = sql.count('%s')
-            print(f"  DEBUG: SQL has {placeholder_count} placeholders (%s)")
+            logger.debug(f"  DEBUG: SQL has {placeholder_count} placeholders (%s)")
             
             if placeholder_count != len(params):
-                print(f"  ❌ MISMATCH: SQL expects {placeholder_count} params but got {len(params)}")
+                logger.error(f"  ❌ MISMATCH: SQL expects {placeholder_count} params but got {len(params)}")
                 return None
             
-            print(f"  DEBUG: Executing SQL insert...")
+            logger.debug(f"  DEBUG: Executing SQL insert...")
             cur.execute(sql, params)
             
-            print(f"  DEBUG: Fetching returned latent_factor_id...")
+            logger.debug(f"  DEBUG: Fetching returned latent_factor_id...")
             result = cur.fetchone()
             if not result:
-                print(f"  ❌ ERROR: No result returned from INSERT")
+                logger.error(f"  ❌ ERROR: No result returned from INSERT")
                 return None
                 
             latent_factor_id = result[0]
-            print(f"  DEBUG: Got latent_factor_id = {latent_factor_id}")
+            logger.debug(f"  DEBUG: Got latent_factor_id = {latent_factor_id}")
             conn.commit()
             
-            print(f"✅ Saved latent factors (id={latent_factor_id}) for output_id={output_id}")
+            logger.debug(f"✅ Saved latent factors (id={latent_factor_id}) for output_id={output_id}")
             return latent_factor_id
             
     except Exception as e:
-        print(f"❌ ERROR saving latent factors: {e}")
+        logger.error(f"❌ ERROR saving latent factors: {e}")
         return None

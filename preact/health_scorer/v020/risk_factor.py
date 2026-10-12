@@ -1,460 +1,758 @@
+import numpy as np
+import logging
+import re
+from datetime import datetime
+from dateutil import relativedelta
 from typing import Dict, Any, Optional
-import math
+
 
 class RiskFactorScorer:
     """
-    Scores risk factors (smoking, alcohol, BMI) using normalized formulas.
+    Redesigned Risk Factor Scorer - v0.2.0
     
-    This is the v0.2.0 redesigned version that returns R ∈ [0,1] where:
-    - 0 = no risk burden
-    - 1 = maximum risk burden
+    Outputs R ∈ [0, 1] where:
+    - 0 = no risk exposure
+    - 1 = maximum observed risk burden
     
-    Question structure (from actual survey):
-    - smoking (q12): "Yes, current smoker" / "Former smoker" / "No, never smoked" / "I'd prefer not to answer"
-    - smokingperday (q13): Number of cigarettes per day (if current smoker)
-    - alcohol (q14): "Yes" / "No" / "I'd prefer not to answer"
-    - alcoholperweek (q15): Number of standard drinks per week
-    - weight (q30): Weight in kg
-    - height (q31): Height in cm
-    
-    BMI calculation uses:
-    - weight, height from demographics
-    - exercise data from health_factor scorer (used to adjust BMI risk by activity level)
-    
-    Risk scoring uses GBD (Global Burden of Disease) weights:
-    - Smoking: ~8% of global DALYs (Disability-Adjusted Life Years)
-    - Alcohol: ~5% of global DALYs
-    - High BMI: ~7% of global DALYs
-    
-    Total risk normalized to [0,1] with R_MAX = sum of max individual risks
+    Key changes from v0.1.0:
+    - Removed negative sign (no longer pre-formatted as curvature)
+    - All components normalized to [0, 1]
+    - Uses GBD rank-based weights as multipliers (not geometric coefficients)
+    - Family history used as metadata to modulate other risks
+    - Pure burden index, independent of downstream geometry
     """
-    
-    # Maximum risk values for normalization (based on GBD burden estimates)
-    # These represent the "worst case" scenario for each risk factor
-    SMOKING_MAX = 0.40   # Max smoking risk (2+ packs/day current smoker)
-    ALCOHOL_MAX = 0.30   # Max alcohol risk (heavy drinking, 30+ drinks/week over threshold)
-    BMI_MAX = 0.35       # Max BMI risk (severe obesity, BMI >= 45)
-    
-    # Total maximum combined risk
-    R_MAX = SMOKING_MAX + ALCOHOL_MAX + BMI_MAX  # = 1.05, will normalize to ensure R ≤ 1
-    
+
     def __init__(
         self,
         question_map: Dict[str, int],
-        question_options: Dict[str, Dict[str, Any]] = None
+        question_options: Dict[str, Dict[str, Any]] = None,
+        risk_lookup: Optional[Dict[str, dict]] = None,
+        condition_metadata: Dict[int, Dict[str, Any]] = None
     ):
         self.question_map = question_map
         self.question_options = question_options or {}
+        self.risk_lookup = risk_lookup or {}
+        self.condition_metadata = condition_metadata or {}
 
+    # --- Helper methods for question mapping and response ---
     def _get_question_key(self, question_id: str) -> Optional[int]:
         """Get the numeric question_key for a given question_id."""
         return self.question_map.get(question_id)
 
     def _get_response(self, responses: Dict[int, Any], question_id: str, default: Any = None) -> Any:
-        """Return the coerced response for a logical question_id using the question_map."""
+        """Return the response for a logical question_id using the question_map."""
         q_key = self._get_question_key(question_id)
         if q_key is None:
             return default
         return responses.get(q_key, default)
 
-    def score(self, survey_data: dict, exercise_data: dict = None) -> float:
+    @staticmethod
+    def _parse_count(value: Any) -> float:
         """
-        Compute total normalized risk factor score R ∈ [0,1].
-        
-        Args:
-            survey_data: Survey data dict with keys: health, demographics, sex_country
-            exercise_data: Dict with exercise info (from health_factor scorer):
-                {
-                    'do': "Yes" / "No" / "Not currently",
-                    'days': number of days per week (0-7),
-                    'amount': exercise amount per session
-                }
+        A days, amount or uses answer as a number. The scale's top answer is a label,
+        "More than 5 drinks per day" (or packs, uses), read as one more than its
+        number (6). Anything else unreadable counts as 0.
+        """
+        if value is None:
+            return 0.0
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            pass
+        match = re.match(r"\s*more than\s+(\d+(?:\.\d+)?)", str(value), re.IGNORECASE)
+        return float(match.group(1)) + 1.0 if match else 0.0
+
+    # --- Normalized risk component methods ---
+    
+    def _smoking_risk_normalized(self, responses: dict) -> float:
+        """
+        Normalized smoking risk: r_smoking ∈ [0, 1]
         
         Returns:
-            R ∈ [0,1] where 0 = no risk, 1 = maximum risk burden
+            0.0 = no smoking
+            1.0 = extreme heavy smoker (7 days/week × 3 packs/day = 21 pack-weeks)
         """
-        print(f"\n=== DEBUG: RiskFactorScorer.score (v0.2.0 normalized) ===")
-        health_responses = survey_data.get("health", {})
-        demographics_responses = survey_data.get("demographics", {})
-        sex = survey_data.get("sex_country", {}).get("sex")
-        
-        print(f"Health responses: {list(health_responses.keys())}")
-        print(f"Demographics responses: {list(demographics_responses.keys())}")
-        print(f"Sex: {sex}")
-        print(f"Exercise data: {exercise_data}")
-        
-        # Calculate individual normalized risk components (all in [0, R_MAX_component])
-        smoking_risk = self._smoking_risk_normalized(health_responses)
-        print(f"  Smoking risk (normalized): {smoking_risk:.4f} (max={self.SMOKING_MAX})")
-        
-        alcohol_risk = self._alcohol_risk_normalized(health_responses, sex)
-        print(f"  Alcohol risk (normalized): {alcohol_risk:.4f} (max={self.ALCOHOL_MAX})")
-        
-        bmi_risk = self._bmi_risk_normalized(demographics_responses, exercise_data)
-        print(f"  BMI risk (normalized): {bmi_risk:.4f} (max={self.BMI_MAX})")
-        
-        # Sum all risk components
-        total_risk_raw = smoking_risk + alcohol_risk + bmi_risk
-        print(f"  Total risk (raw): {total_risk_raw:.4f}")
-        
-        # Normalize to [0, 1]
-        # R_MAX is slightly > 1 to allow for extreme cases, so we cap at 1.0
-        total_risk_normalized = min(1.0, total_risk_raw / self.R_MAX)
-        print(f"Total Risk Factor (R): {total_risk_normalized:.4f}")
-        
-        return total_risk_normalized
-    
-    def _smoking_risk_normalized(self, responses: Dict[int, Any]) -> float:
-        """
-        Score smoking risk normalized to [0, SMOKING_MAX].
-        
-        Formula based on GBD burden (~8% of DALYs):
-        - Never smoked: 0
-        - Former smoker: 0.10 (residual risk, ~25% of max)
-        - Current smoker: 0.10 + (cigarettes_per_day / 40) * 0.30
-        
-        Max risk: 0.10 + (40/40) * 0.30 = 0.40 for 40+ cigarettes/day (2 packs)
-        """
-        smoking = self._get_response(responses, "smoking")
-        print(f"    _smoking_risk_normalized: raw value = {smoking}")
-        if smoking is None:
-            print(f"    _smoking_risk_normalized: returning 0.0 (None)")
-            return 0.0
+        q_current = "smoke"
+        q_freq = "smokedayperweek"
+        q_amount = "smokeamount"
+        q_last = "smokelastdate"
 
-        val = str(smoking).strip().lower()
+        resp_current = self._get_response(responses, q_current, default=None)
+        resp_freq = self._get_response(responses, q_freq, default=None)
+        resp_amount = self._get_response(responses, q_amount, default=None)
+        resp_last = self._get_response(responses, q_last, default=None)
         
-        # Never smoked
-        if "never" in val or val == "no":
-            print(f"    _smoking_risk_normalized: '{val}' -> 0.0 (never smoked)")
+        if resp_current == "No" or resp_current is None:
             return 0.0
         
-        # Former smoker
-        if "former" in val or "used to" in val or "quit" in val:
-            risk = 0.10  # Residual risk
-            print(f"    _smoking_risk_normalized: '{val}' -> {risk:.4f} (former smoker)")
-            return risk
+        # Parse frequency and amount
+        freq_days = self._parse_count(resp_freq)
+        amount = self._parse_count(resp_amount)
         
-        # Current smoker
-        if "yes" in val or "current" in val:
-            # Get cigarettes per day
-            cigarettes_per_day = self._get_response(responses, "smokingperday", 0)
-            print(f"    _smoking_risk_normalized: cigarettes_per_day = {cigarettes_per_day}")
-            try:
-                cigs = float(cigarettes_per_day)
-            except (ValueError, TypeError) as e:
-                print(f"    _smoking_risk_normalized: failed to convert cigarettes_per_day to float: {e}, using 0")
-                cigs = 0
+        if resp_current == "Yes":
+            intensity = freq_days * amount
+            max_intensity = 21.0  # 7 days × 3 packs = extreme heavy smoker
+            r_smoking = min(1.0, intensity / max_intensity)
+            return r_smoking
+        
+        if resp_current == "Not currently":
+            base_intensity = freq_days * amount
+            months_since = None
+            if resp_last:
+                try:
+                    dt = datetime.strptime(resp_last, "%Y-%m-%d")
+                    now = datetime.now()
+                    delta = relativedelta.relativedelta(now, dt)
+                    months_since = delta.years * 12 + delta.months
+                except Exception:
+                    months_since = None
             
-            # Cap at 40 cigarettes/day (2 packs)
-            cigs = min(cigs, 40)
-            
-            # Formula: 0.10 + (cigs/40) * 0.30
-            risk = 0.10 + (cigs / 40.0) * 0.30
-            print(f"    _smoking_risk_normalized: '{val}' + {cigs} cigs/day -> {risk:.4f}")
-            return risk
+            if months_since and months_since > 0:
+                max_intensity = 21.0
+                decay = base_intensity / (max_intensity * max(1, months_since))
+                r_smoking = min(1.0, decay)
+                return r_smoking
+            else:
+                return 0.0
         
-        # Prefer not to answer - assume moderate risk
-        risk = 0.15
-        print(f"    _smoking_risk_normalized: '{val}' -> {risk:.4f} (prefer not to answer)")
-        return risk
-    
-    def _alcohol_risk_normalized(self, responses: Dict[int, Any], sex: Optional[str]) -> float:
-        """
-        Score alcohol risk normalized to [0, ALCOHOL_MAX] using gender-specific thresholds.
-        
-        WHO/CDC guidelines:
-        - Men: > 14 drinks/week is high risk
-        - Women: > 7 drinks/week is high risk
-        
-        Formula based on GBD burden (~5% of DALYs):
-        - No drinking: 0
-        - Moderate (within guidelines): 0.05
-        - High (exceeds guidelines): 0.05 + (excess_drinks / 30) * 0.25
-        
-        Max risk: 0.05 + (30/30) * 0.25 = 0.30 for 30+ excess drinks/week
-        """
-        alcohol = self._get_response(responses, "alcohol")
-        print(f"    _alcohol_risk_normalized: raw value = {alcohol}, sex = {sex}")
-        if alcohol is None:
-            print(f"    _alcohol_risk_normalized: returning 0.0 (None)")
-            return 0.0
+        return 0.0
 
-        val = str(alcohol).strip().lower()
+    def _alcohol_risk_normalized(self, responses: dict, sex: str = None) -> float:
+        """
+        Normalized alcohol risk: r_alcohol ∈ [0, 1]
+        Gender-adjusted using NIAAA heavy drinking thresholds
         
-        # No drinking
-        if val == "no":
-            print(f"    _alcohol_risk_normalized: '{val}' -> 0.0 (no drinking)")
+        Returns:
+            0.0 = no drinking or below threshold
+            1.0 = at or above heavy drinking threshold
+        """
+        q_current = "alcohol"
+        q_freq = "alcoholdayperweek"
+        q_amount = "alcoholamount"
+        q_last = "alcohollastdate"
+
+        resp_current = self._get_response(responses, q_current, default=None)
+        resp_freq = self._get_response(responses, q_freq, default=None)
+        resp_amount = self._get_response(responses, q_amount, default=None)
+        resp_last = self._get_response(responses, q_last, default=None)
+        
+        if resp_current == "No" or resp_current is None:
             return 0.0
         
-        # Drinking
-        if val == "yes":
-            # Get drinks per week
-            drinks_per_week = self._get_response(responses, "alcoholperweek", 0)
-            print(f"    _alcohol_risk_normalized: drinks_per_week = {drinks_per_week}")
-            try:
-                drinks = float(drinks_per_week)
-            except (ValueError, TypeError) as e:
-                print(f"    _alcohol_risk_normalized: failed to convert drinks_per_week to float: {e}, using 0")
-                drinks = 0
+        # Parse frequency and amount
+        freq_days = self._parse_count(resp_freq)
+        amount = self._parse_count(resp_amount)
+        
+        drinks_per_week = freq_days * amount
+        
+        # Determine heavy drinking threshold (NIAAA)
+        gender = str(sex).strip().lower() if sex else "unknown"
+        if "female" in gender or "woman" in gender:
+            threshold = 8.0
+        elif "male" in gender or "man" in gender:
+            threshold = 15.0
+        else:
+            threshold = 8.0  # Conservative default
+        
+        if resp_current == "Yes":
+            r_alcohol = min(1.0, drinks_per_week / threshold)
+            return r_alcohol
+        
+        if resp_current == "Not currently":
+            months_since = None
+            if resp_last:
+                try:
+                    dt = datetime.strptime(resp_last, "%Y-%m-%d")
+                    now = datetime.now()
+                    delta = relativedelta.relativedelta(now, dt)
+                    months_since = delta.years * 12 + delta.months
+                except Exception:
+                    months_since = None
             
-            # Determine gender-specific threshold
-            if sex is None:
-                print(f"    _alcohol_risk_normalized: sex is None, using male threshold (14)")
-                threshold = 14
+            if months_since and months_since > 0:
+                base_drinks = drinks_per_week
+                decay = base_drinks / (threshold * max(1, months_since))
+                r_alcohol = min(1.0, decay)
+                return r_alcohol
             else:
-                gender = str(sex).strip().lower()
-                if gender == "female":
-                    threshold = 7
-                    print(f"    _alcohol_risk_normalized: female threshold = 7")
-                else:  # Male or other
-                    threshold = 14
-                    print(f"    _alcohol_risk_normalized: male/other threshold = 14")
-            
-            # Calculate risk
-            if drinks <= threshold:
-                # Moderate drinking - small baseline risk
-                risk = 0.05
-                print(f"    _alcohol_risk_normalized: {drinks} drinks/week <= {threshold} threshold -> {risk:.4f} (moderate)")
-            else:
-                # High risk drinking
-                excess = drinks - threshold
-                # Cap excess at 30 drinks/week
-                excess = min(excess, 30)
-                risk = 0.05 + (excess / 30.0) * 0.25
-                print(f"    _alcohol_risk_normalized: {drinks} drinks/week > {threshold} threshold, excess={excess} -> {risk:.4f} (high)")
-            
-            return risk
+                return 0.0
         
-        # Prefer not to answer - assume low-moderate risk
-        risk = 0.10
-        print(f"    _alcohol_risk_normalized: '{val}' -> {risk:.4f} (prefer not to answer)")
-        return risk
-    
-    def _bmi_risk_normalized(self, responses: Dict[int, Any], exercise_data: dict = None) -> float:
+        return 0.0
+
+    def _drug_risk_normalized(self, responses: dict) -> float:
         """
-        Score BMI risk normalized to [0, BMI_MAX] adjusted for physical activity.
+        Normalized recreational drug risk: r_drugs ∈ [0, 1]
         
-        BMI categories (WHO):
-        - < 18.5: Underweight
-        - 18.5-24.9: Normal
-        - 25.0-29.9: Overweight
-        - 30.0-34.9: Obese Class I
-        - 35.0-39.9: Obese Class II
-        - >= 40.0: Obese Class III
-        
-        Formula based on GBD burden (~7% of DALYs) with activity adjustment:
-        1. Calculate BMI = weight_kg / (height_m)^2
-        2. Determine base risk from BMI category
-        3. Adjust risk based on exercise level
-        
-        Base risk (before exercise adjustment):
-        - Normal (18.5-24.9): 0
-        - Underweight (< 18.5): 0.05 + (18.5 - BMI) * 0.02
-        - Overweight (25.0-29.9): (BMI - 24.9) * 0.015
-        - Obese I (30.0-34.9): 0.075 + (BMI - 30.0) * 0.02
-        - Obese II (35.0-39.9): 0.175 + (BMI - 35.0) * 0.025
-        - Obese III (>= 40.0): 0.30 + (BMI - 40.0) * 0.01 (cap at 0.35)
-        
-        Exercise adjustment multiplier (applied to risk):
-        - High activity (>= 3.5 hrs/week): 0.7 (30% reduction)
-        - Moderate activity (1.5-3.5 hrs/week): 0.85 (15% reduction)
-        - Low activity (0.5-1.5 hrs/week): 0.95 (5% reduction)
-        - Minimal activity (< 0.5 hrs/week): 1.0 (no reduction)
+        Returns:
+            0.0 = no drug use
+            1.0 = extreme usage (7 days/week × 5 times/day = 35)
         """
-        weight = self._get_response(responses, "weight")
-        height = self._get_response(responses, "height")
+        q_current = "recdrugs"
+        q_freq = "drugfrequency"
+        q_amount = "drugamount"
+        q_last = "druglastdate"
+
+        resp_current = self._get_response(responses, q_current, default=None)
+        resp_freq = self._get_response(responses, q_freq, default=None)
+        resp_amount = self._get_response(responses, q_amount, default=None)
+        resp_last = self._get_response(responses, q_last, default=None)
         
-        print(f"    _bmi_risk_normalized: weight={weight}, height={height}")
-        
-        if weight is None or height is None:
-            print(f"    _bmi_risk_normalized: missing weight or height, returning 0.0")
+        if resp_current == "No" or resp_current is None:
             return 0.0
+        
+        # Parse frequency and amount
+        freq_days = self._parse_count(resp_freq)
+        amount = self._parse_count(resp_amount)
+        
+        # Default amount to 1 if missing but frequency > 0
+        if amount == 0 and freq_days > 0:
+            amount = 1.0
+        
+        if resp_current == "Yes":
+            intensity = freq_days * amount
+            max_intensity = 35.0  # 7 days × 5 times = extreme usage
+            r_drugs = min(1.0, intensity / max_intensity)
+
+            return r_drugs
+        
+        if resp_current == "Not currently":
+            base_intensity = freq_days * amount
+            months_since = None
+            if resp_last:
+                try:
+                    dt = datetime.strptime(resp_last, "%Y-%m-%d")
+                    now = datetime.now()
+                    delta = relativedelta.relativedelta(now, dt)
+                    months_since = delta.years * 12 + delta.months
+                except Exception:
+                    months_since = None
+            
+            if months_since and months_since > 0:
+                max_intensity = 35.0
+                decay = base_intensity / (max_intensity * max(1, months_since))
+                r_drugs = min(1.0, decay)
+
+                return r_drugs
+            else:
+                return 0.0
+        
+        return 0.0
+
+    def _bmi_risk_normalized(self, responses: dict, exercise_data: dict = None) -> float:
+        """
+        Normalized BMI risk: r_bmi ∈ [0, 1]
+        Uses U-curve with optimal range [18.5, 24.9]
+        
+        Returns:
+            0.0 = optimal BMI
+            1.0 = extreme deviation (underweight < 12.5 or obese III ≥ 40)
+        """
+        q_weight = "weightvalue"
+        q_weight_unit = "weightunit"
+        q_height = "heightvalue"
+        q_height_unit = "heightunit"
+
+        resp_weight = self._get_response(responses, q_weight, default=None)
+        resp_weight_unit = self._get_response(responses, q_weight_unit, default=None)
+        resp_height = self._get_response(responses, q_height, default=None)
+        resp_height_unit = self._get_response(responses, q_height_unit, default=None)
+        
+        # Parse numeric values
+        try:
+            weight = float(resp_weight) if resp_weight else None
+        except (ValueError, TypeError):
+            weight = None
         
         try:
-            weight_kg = float(weight)
-            height_cm = float(height)
-        except (ValueError, TypeError) as e:
-            print(f"    _bmi_risk_normalized: failed to convert weight/height to float: {e}, returning 0.0")
+            height = float(resp_height) if resp_height else None
+        except (ValueError, TypeError):
+            height = None
+        
+        weight_unit = str(resp_weight_unit).lower() if resp_weight_unit else None
+        height_unit = str(resp_height_unit).lower() if resp_height_unit else None
+
+        if not weight or not height or not weight_unit or not height_unit:
+            import warnings
+            warnings.warn(f"Insufficient BMI data: weight={weight}, height={height}, units=({weight_unit}, {height_unit})")
+            return 0.0  # Cannot calculate
+
+        # Convert weight to kg
+        if "lb" in weight_unit:
+            weight = weight * 0.453592
+        
+        # Convert height to meters
+        if "cm" in height_unit:
+            height = height / 100.0
+        elif "in" in height_unit:
+            height = height * 0.0254
+        
+        if height <= 0:
             return 0.0
         
-        # Validate ranges
-        if weight_kg <= 0 or height_cm <= 0:
-            print(f"    _bmi_risk_normalized: invalid weight or height (<=0), returning 0.0")
-            return 0.0
+        bmi = weight / (height ** 2)
         
-        # Calculate BMI
-        height_m = height_cm / 100.0
-        bmi = weight_kg / (height_m ** 2)
-        print(f"    _bmi_risk_normalized: BMI = {bmi:.2f}")
-        
-        # Determine base risk from BMI
-        if bmi < 18.5:
-            # Underweight
-            deficit = 18.5 - bmi
-            base_risk = 0.05 + deficit * 0.02
-            base_risk = min(base_risk, 0.15)  # Cap underweight risk at 0.15
-            category = "Underweight"
-        elif bmi < 25.0:
-            # Normal
-            base_risk = 0.0
-            category = "Normal"
-        elif bmi < 30.0:
-            # Overweight
-            excess = bmi - 24.9
-            base_risk = excess * 0.015
-            category = "Overweight"
-        elif bmi < 35.0:
-            # Obese Class I
-            excess = bmi - 30.0
-            base_risk = 0.075 + excess * 0.02
-            category = "Obese I"
-        elif bmi < 40.0:
-            # Obese Class II
-            excess = bmi - 35.0
-            base_risk = 0.175 + excess * 0.025
-            category = "Obese II"
-        else:
-            # Obese Class III
-            excess = bmi - 40.0
-            base_risk = 0.30 + excess * 0.01
-            base_risk = min(base_risk, 0.35)  # Cap at BMI_MAX
-            category = "Obese III"
-        
-        print(f"    _bmi_risk_normalized: category={category}, base_risk={base_risk:.4f}")
-        
-        # Calculate exercise adjustment multiplier
-        exercise_multiplier = 1.0  # Default: no adjustment
-        
-        if exercise_data is not None:
-            exercise_do = exercise_data.get('do', 'No')
+        # Check for athletic build (BMI 25-27 with high exercise)
+        is_likely_muscular = False
+        if 25.0 < bmi <= 27.0 and exercise_data:
+            exercise_do = exercise_data.get('do')
             exercise_days = exercise_data.get('days', 0)
             exercise_amount = exercise_data.get('amount')
             
-            print(f"    _bmi_risk_normalized: exercise_do={exercise_do}, days={exercise_days}, amount={exercise_amount}")
+            try:
+                days = int(exercise_days)
+            except (ValueError, TypeError):
+                days = 0
             
-            # Only adjust if currently exercising
-            if str(exercise_do).strip().lower() == "yes":
-                # Calculate weekly exercise hours
-                try:
-                    days = float(exercise_days) if exercise_days is not None else 0
-                except (ValueError, TypeError):
-                    days = 0
-                
-                hours_per_session = self._parse_exercise_amount(exercise_amount)
-                weekly_hours = days * hours_per_session
-                
-                print(f"    _bmi_risk_normalized: weekly_hours={weekly_hours}")
-                
-                # Determine adjustment multiplier
-                if weekly_hours >= 3.5:
-                    exercise_multiplier = 0.7  # High activity: 30% reduction
-                    activity_level = "High"
-                elif weekly_hours >= 1.5:
-                    exercise_multiplier = 0.85  # Moderate activity: 15% reduction
-                    activity_level = "Moderate"
-                elif weekly_hours >= 0.5:
-                    exercise_multiplier = 0.95  # Low activity: 5% reduction
-                    activity_level = "Low"
+            # Parse hours per session
+            try:
+                hours = float(exercise_amount) if exercise_amount else 0
+            except (ValueError, TypeError):
+                # Try parsing descriptive strings
+                amount_str = str(exercise_amount).lower()
+                if "more than 2" in amount_str or "2+" in amount_str:
+                    hours = 2.5
+                elif "2" in amount_str:
+                    hours = 2.0
+                elif "1" in amount_str:
+                    hours = 1.0
+                elif "0.5" in amount_str or "30" in amount_str:
+                    hours = 0.5
+                elif "0.25" in amount_str or "15" in amount_str:
+                    hours = 0.25
                 else:
-                    exercise_multiplier = 1.0  # Minimal activity: no reduction
-                    activity_level = "Minimal"
-                
-                print(f"    _bmi_risk_normalized: activity_level={activity_level}, multiplier={exercise_multiplier}")
+                    hours = 0
+            
+            # Athletic criteria: 4+ days/week, 1+ hours/session
+            if str(exercise_do).lower() == "yes" and days >= 4 and hours >= 1.0:
+                is_likely_muscular = True
+        
+        # Normalized BMI risk (U-curve)
+        if bmi < 18.5:
+            # Underweight: linear scaling from 18.5 down to 12.5 (severe)
+            deviation = 18.5 - bmi
+            r_bmi = min(1.0, deviation / 6.0)  # 6.0 = 18.5 - 12.5
+            return r_bmi
+        elif 18.5 <= bmi < 25.0:
+            # Optimal range
+            return 0.0
+        elif 25.0 <= bmi < 30.0:
+            # Overweight (unless athletic)
+            if is_likely_muscular:
+                return 0.0
             else:
-                print(f"    _bmi_risk_normalized: not currently exercising, multiplier=1.0")
+                # Linear scaling: 25-30 maps to 0.2-0.4
+                r_bmi = 0.2 + ((bmi - 25.0) / 5.0) * 0.2
+                return r_bmi
+        elif 30.0 <= bmi < 35.0:
+            # Obese I: 0.5-0.7
+            r_bmi = 0.5 + ((bmi - 30.0) / 5.0) * 0.2
+            return r_bmi
+        elif 35.0 <= bmi < 40.0:
+            # Obese II: 0.7-0.9
+            r_bmi = 0.7 + ((bmi - 35.0) / 5.0) * 0.2
+            return r_bmi
         else:
-            print(f"    _bmi_risk_normalized: no exercise data, multiplier=1.0")
+            # Obese III: ≥ 40 = 1.0
+            return 1.0
+
+    def _physical_inactivity_risk_normalized(self, exercise_score: float) -> float:
+        """
+        Normalized physical inactivity risk: r_inactivity ∈ [0, 1]
+        Based on exercise score from health_factor
         
-        # Apply exercise adjustment to base risk
-        adjusted_risk = base_risk * exercise_multiplier
-        print(f"    _bmi_risk_normalized: adjusted_risk = {base_risk:.4f} * {exercise_multiplier} = {adjusted_risk:.4f}")
+        Args:
+            exercise_score: From health_factor (already normalized to 0-1 scale)
+                            1.0 = optimal exercise
+                            0.0 = no exercise
         
-        return adjusted_risk
+        Returns:
+            0.0 = plenty of exercise (low risk)
+            1.0 = no exercise (high risk)
+        """
+        # exercise_score is already normalized to [0,1] from health_factor (a3)
+        # High exercise score = low inactivity risk, so invert it
+        r_inactivity = 1.0 - exercise_score
+        
+        # Ensure bounds
+        return max(0.0, min(1.0, r_inactivity))
+
+    def _diet_risk_normalized(self, nutrition_score: float) -> float:
+        """
+        Normalized diet risk: r_diet ∈ [0, 1]
+        Based on nutrition score from health_factor
+        
+        Args:
+            nutrition_score: From health_factor (already normalized to 0-1 scale)
+                            1.0 = optimal diet
+                            0.0 = poor diet
+        
+        Returns:
+            0.0 = optimal diet (low risk)
+            1.0 = poor diet (high risk)
+        """
+        # nutrition_score is already normalized to [0,1] from health_factor (a5)
+        # High nutrition score = low diet risk, so invert it
+        r_diet = 1.0 - nutrition_score
+        
+        # Ensure bounds
+        return max(0.0, min(1.0, r_diet))
+
+    # --- Clinical indicator risks ---
     
-    def _parse_exercise_amount(self, exercise_amount: Any) -> float:
+    def _detect_indicator_risks(self, indicators: dict) -> list:
         """
-        Parse exercise_amount (q38) to hours per session.
-        Options: "Less than 15 minutes", "0.25", "0.5", "1", "2", "More than 2 hours per day"
+        Detect clinical biomarker risks from user-reported indicators.
+        
+        Args:
+            indicators: Dict with boolean flags (e.g., {"hypertension": True})
+        
+        Returns:
+            List of (risk_abbrev, normalized_value) tuples
+            Binary risks return 1.0 when present
         """
-        if exercise_amount is None:
+        risks = []
+        if indicators.get("hypertension", False):
+            risks.append(("HBP", 1.0))
+        if indicators.get("high_cholesterol", False):
+            risks.append(("HTC", 1.0))
+        if indicators.get("high_glucose", False):
+            risks.append(("HPG", 1.0))
+        return risks
+    
+    def _detect_familyhx_risks(self, familyhx: dict, family_condition_keys: list = None) -> list:
+        """
+        Detect family history-based risk factors.
+        
+        Maps family history to clinical indicator risks with reduced weight (0.5).
+        
+        Args:
+            familyhx: Dict with boolean indicators like {"hypertension": True}
+            family_condition_keys: List of condition_key integers from parsed family history
+        
+        Returns:
+            List of (risk_abbrev, normalized_value) tuples
+            Family history returns 0.5 (genetic predisposition, not current condition)
+        """
+        risks = []
+        
+        # Check direct boolean indicators (50% weight for family history)
+        if familyhx.get("hypertension", False):
+            risks.append(("HBP", 0.5))
+        if familyhx.get("high_cholesterol", False):
+            risks.append(("HTC", 0.5))
+        if familyhx.get("diabetes", False):
+            risks.append(("HPG", 0.5))
+        
+        # Map cerebrovascular family conditions to hypertension risk
+        if family_condition_keys and self.condition_metadata:
+            # Check if hypertension already directly in family history
+            has_direct_hypertension = 32 in family_condition_keys
+            
+            if not has_direct_hypertension:
+                for condition_key in family_condition_keys:
+                    condition = self.condition_metadata.get(condition_key)
+                    if condition:
+                        condition_name = condition.get('condition_name', condition.get('name', '')).lower()
+                        # Map stroke/TIA to hypertension risk
+                        if any(term in condition_name for term in ['cerebrovascular', 'cerebral vascular', 'stroke', 'transient ischemic']):
+                            # Check if HBP not already in risks
+                            if not any(r[0] == "HBP" for r in risks):
+                                risks.append(("HBP", 0.5))
+                                break
+        
+        return risks
+    
+    # --- Condition-based risk scoring ---
+    
+    def _find_matching_risk_id(self, risk_ids: list, age_days: int) -> Optional[str]:
+        """
+        Find the risk_id from a list that matches the user's age.
+        
+        Args:
+            risk_ids: List of risk_id values from condition metadata
+            age_days: User's age in days
+        
+        Returns:
+            The matching risk_id or None if no match found
+        """
+        for risk_id in risk_ids:
+            entry = self.risk_lookup.get(risk_id)
+            if entry:
+                age_lower = entry.get('age_lower_days', 0)
+                age_upper = entry.get('age_upper_days', 99999)
+                if age_lower <= age_days <= age_upper:
+                    return risk_id
+        return None
+    
+    def _score_health_condition_risks_normalized(
+        self, 
+        user_conditions: list, 
+        age_days: int, 
+        multiplier: float = 1.0
+    ) -> float:
+        """
+        Score risk contributions from user's health conditions with normalization.
+        
+        Args:
+            user_conditions: List of condition_key values user has
+            age_days: User's age in days
+            multiplier: Risk multiplier (1.0 for user, 0.5 for family history)
+        
+        Returns:
+            Normalized risk contribution ∈ [0, ~1] from health conditions
+        """
+        if not user_conditions:
             return 0.0
         
-        val = str(exercise_amount).strip()
+        total = 0.0
         
-        # Direct string matches
-        if val == "Less than 15 minutes":
-            return 0.25
-        elif val == "More than 2 hours per day":
-            return 2.5
+        for idx, condition_key in enumerate(user_conditions, 1):
+            condition = self.condition_metadata.get(condition_key)
+            if not condition:
+                continue
+            
+            # Get risk_factor_mappings (array of risk_id values)
+            risk_ids = condition.get('risk_factor_mappings', [])
+            if not risk_ids:
+                continue
+            
+            # Find the risk_id that matches user's age
+            matching_risk_id = self._find_matching_risk_id(risk_ids, age_days)
+            if not matching_risk_id:
+                continue
+            
+            # Lookup risk entry
+            risk_entry = self.risk_lookup.get(matching_risk_id)
+            if risk_entry:
+                risk_factor = float(risk_entry.get('risk_factor', 0))
+                age_factor = float(risk_entry.get('age_factor', 0))
+                
+                # Normalize: typical risk_factor × age_factor ranges 0.01 - 1.5
+                # We'll normalize by dividing by 1.5 (observed max)
+                raw_contribution = risk_factor * age_factor * multiplier
+                normalized_contribution = min(1.0, raw_contribution / 1.5)
+                
+                total += normalized_contribution
+                
+                risk_abbrev = risk_entry.get('risk_abbrev', 'UNKNOWN')
+                risk_name = risk_entry.get('risk_name', 'Unknown')
+                condition_name = condition.get('condition_name', condition.get('name', 'Unknown'))
         
-        # Try direct numeric parsing
-        try:
-            return float(val)
-        except ValueError:
-            return 0.0
-
-
-# Helper functions for risk interpretation
-
-def categorize_smoking_risk(smoking_risk: float) -> str:
-    """
-    Categorize smoking risk burden.
+        return total
     
-    Args:
-        smoking_risk: Normalized smoking risk score [0, SMOKING_MAX=0.40]
+    # --- GBD weight lookup ---
     
-    Returns:
-        Risk category string
-    """
-    if smoking_risk == 0:
-        return "None"
-    elif smoking_risk <= 0.10:
-        return "Former Smoker"
-    elif smoking_risk <= 0.20:
-        return "Light to Moderate"
-    elif smoking_risk <= 0.30:
-        return "Heavy"
-    else:
-        return "Very Heavy"
+    def _get_gbd_weight(self, risk_abbrev: str, age_days: int) -> float:
+        """
+        Get GBD rank-based weight for a risk factor at given age.
+        
+        Args:
+            risk_abbrev: Risk abbreviation (e.g., "SMK", "ALC", "BMI")
+            age_days: User's age in days
+        
+        Returns:
+            Weight v ∈ [0, 1] based on rank (1.0 for #1, 0.9 for #2, ..., 0.1 for #10)
+            Returns 0.5 as default if not found in lookup
+        """
+        for risk_id, entry in self.risk_lookup.items():
+            abbrev = entry.get("risk_abbrev") or entry.get("Factor Abbrev.")
+            age_lower = entry.get("age_lower_days") or entry.get("Age Band Affected lower bound (days)", 0)
+            age_upper = entry.get("age_upper_days") or entry.get("Age Band Affected upper bound (days)", 99999)
+            
+            if abbrev == risk_abbrev and age_lower <= age_days <= age_upper:
+                # Get determinant weight (rank-based: 1.0, 0.9, ..., 0.1)
+                # This is stored in the risk_lookup table
+                weight = float(entry.get("risk_factor", 0.5))  # Use risk_factor column as weight
+                return weight
+        
+        # Default weight if not found
+        return 0.5
 
+    # --- Family history metadata integration ---
+    
+    def _modulate_risk_by_family_history(
+        self, 
+        base_risk: float, 
+        family_condition_keys: list,
+        relevant_condition_categories: list
+    ) -> float:
+        """
+        Modulate a risk component based on family history.
+        
+        Args:
+            base_risk: Baseline risk value [0, 1]
+            family_condition_keys: List of condition keys from family history
+            relevant_condition_categories: List of condition categories to check
+                (e.g., ["cardiovascular", "diabetes"] for glucose risk)
+        
+        Returns:
+            Modulated risk (increased if family history present)
+        """
+        if not family_condition_keys or not self.condition_metadata:
+            return base_risk
+        
+        # Check if any family conditions match relevant categories
+        has_family_history = False
+        for condition_key in family_condition_keys:
+            condition = self.condition_metadata.get(condition_key)
+            if condition:
+                category = condition.get('condition_category', '').lower()
+                if any(cat in category for cat in relevant_condition_categories):
+                    has_family_history = True
+                    break
+        
+        if has_family_history:
+            # Increase risk by 50% if family history present (capped at 1.0)
+            modulated_risk = min(1.0, base_risk * 1.5)
+            return modulated_risk
+        
+        return base_risk
 
-def categorize_alcohol_risk(alcohol_risk: float) -> str:
-    """
-    Categorize alcohol risk burden.
+    # --- Main scoring method ---
     
-    Args:
-        alcohol_risk: Normalized alcohol risk score [0, ALCOHOL_MAX=0.30]
-    
-    Returns:
-        Risk category string
-    """
-    if alcohol_risk == 0:
-        return "None"
-    elif alcohol_risk <= 0.05:
-        return "Moderate"
-    elif alcohol_risk <= 0.15:
-        return "High"
-    else:
-        return "Very High"
-
-
-def categorize_bmi_risk(bmi_risk: float) -> str:
-    """
-    Categorize BMI risk burden.
-    
-    Args:
-        bmi_risk: Normalized BMI risk score [0, BMI_MAX=0.35]
-    
-    Returns:
-        Risk category string
-    """
-    if bmi_risk == 0:
-        return "Normal"
-    elif bmi_risk <= 0.075:
-        return "Low"
-    elif bmi_risk <= 0.175:
-        return "Moderate"
-    elif bmi_risk <= 0.30:
-        return "High"
-    else:
-        return "Very High"
+    def score(
+        self, 
+        survey_data: dict, 
+        exercise_score: float = 0, 
+        nutrition_score: float = 0, 
+        exercise_data: dict = None
+    ) -> tuple:
+        """
+        Compute normalized risk index R ∈ [0, 1]
+        
+        Args:
+            survey_data: Survey response data
+            exercise_score: Pre-calculated exercise score from HealthFactorScorer
+            nutrition_score: Pre-calculated nutrition score from HealthFactorScorer
+            exercise_data: Exercise details (do, days, amount)
+        
+        Returns:
+            (R, r_components) where:
+            - R ∈ [0, 1] where 0 = no risk, 1 = maximum risk burden
+            - r_components: dict with all component values for latent factor tracking
+        """
+        risk_responses = survey_data.get("risk", {})
+        age_days = survey_data.get("age_days", 0)
+        sex = survey_data.get("sex_country", {}).get("sex")
+        family_condition_keys = survey_data.get("family_condition_keys", [])
+        indicators = survey_data.get("indicators", {})
+        familyhx = survey_data.get("familyhx", {})
+        
+        # === Behavioral & Environmental Risks ===
+        # Currently implemented risks (have survey question mappings):
+        #   SMK, ALC, DRG, BMI, PHI, DTR (behavioral)
+        #   HBP, HPG, HTC (clinical indicators)
+        # 
+        # Available in WHO GBD lookup but NOT YET IMPLEMENTED (no survey questions):
+        #   Environmental: APP (air pollution), HAP (household air), OCP (occupational), 
+        #                  PB (lead), UIW (water quality), SAN (sanitation)
+        #   Nutritional: FED (iron deficiency), VAD (vitamin A), ZND (zinc)
+        #   Historical: CSA (childhood sexual abuse), CUW (childhood underweight), 
+        #              SOB (suboptimal breastfeeding)
+        #
+        # To add a new risk: (1) Add survey questions, (2) Create _<name>_risk_normalized() 
+        # method, (3) Add to behavioral_risk calculation with GBD weight
+        
+        r_smoking = self._smoking_risk_normalized(risk_responses)
+        r_alcohol = self._alcohol_risk_normalized(risk_responses, sex)
+        r_drugs = self._drug_risk_normalized(risk_responses)
+        r_bmi = self._bmi_risk_normalized(risk_responses, exercise_data)
+        r_inactivity = self._physical_inactivity_risk_normalized(exercise_score)
+        r_diet = self._diet_risk_normalized(nutrition_score)
+        
+        # Get GBD weights for behavioral risks
+        v_smoking = self._get_gbd_weight("SMK", age_days) if r_smoking > 0 else 0
+        v_alcohol = self._get_gbd_weight("ALC", age_days) if r_alcohol > 0 else 0
+        v_drugs = self._get_gbd_weight("DRG", age_days) if r_drugs > 0 else 0
+        v_bmi = self._get_gbd_weight("BMI", age_days) if r_bmi > 0 else 0
+        v_inactivity = self._get_gbd_weight("PHI", age_days) if r_inactivity > 0 else 0
+        v_diet = self._get_gbd_weight("DTR", age_days) if r_diet > 0 else 0
+        
+        # === Clinical Indicator Risks ===
+        indicator_risks = self._detect_indicator_risks(indicators)
+        family_risks = self._detect_familyhx_risks(familyhx, family_condition_keys)
+        
+        # Merge indicator and family risks (keep highest value per risk)
+        clinical_risk_dict = {}
+        for risk_abbrev, value in indicator_risks + family_risks:
+            if risk_abbrev not in clinical_risk_dict or value > clinical_risk_dict[risk_abbrev]:
+                clinical_risk_dict[risk_abbrev] = value
+        
+        # Get GBD weights for clinical risks
+        clinical_contributions = []
+        for risk_abbrev, r_value in clinical_risk_dict.items():
+            v_clinical = self._get_gbd_weight(risk_abbrev, age_days)
+            contribution = v_clinical * r_value
+            clinical_contributions.append((risk_abbrev, r_value, v_clinical, contribution))
+        
+        # === Health Condition Risks ===
+        user_conditions = survey_data.get("comorbidity", {}).get("conditions", [])
+        condition_risk_user = 0.0
+        condition_risk_family = 0.0
+        
+        if user_conditions:
+            condition_risk_user = self._score_health_condition_risks_normalized(
+                user_conditions, age_days, multiplier=1.0
+            )
+        
+        if family_condition_keys:
+            condition_risk_family = self._score_health_condition_risks_normalized(
+                family_condition_keys, age_days, multiplier=0.5
+            )
+        
+        # === Compute Total Risk ===
+        
+        # Behavioral risks (weighted)
+        behavioral_risk = (v_smoking * r_smoking + 
+                          v_alcohol * r_alcohol + 
+                          v_drugs * r_drugs + 
+                          v_bmi * r_bmi + 
+                          v_inactivity * r_inactivity + 
+                          v_diet * r_diet)
+        
+        # Clinical risks (weighted)
+        clinical_risk = sum(contrib for _, _, _, contrib in clinical_contributions)
+        
+        # Condition risks (already normalized)
+        condition_risk = condition_risk_user + condition_risk_family
+        
+        # Total risk (sum of all components)
+        R_total = behavioral_risk + clinical_risk + condition_risk
+        
+        # Normalize to [0, 1] by dividing by empirical maximum
+        # Observed max is typically around 3.0-4.0 for extreme cases
+        # We'll use 3.0 as normalizing constant
+        R_normalized = min(1.0, R_total / 3.0)
+        
+        # Package components for latent factor tracking
+        r_components = {
+            'smoking': r_smoking,
+            'smoking_gbd_weight': v_smoking,
+            'alcohol': r_alcohol,
+            'alcohol_gbd_weight': v_alcohol,
+            'drugs': r_drugs,
+            'drugs_gbd_weight': v_drugs,
+            'bmi': r_bmi,
+            'bmi_gbd_weight': v_bmi,
+            'physical_inactivity': r_inactivity,
+            'physical_inactivity_gbd_weight': v_inactivity,
+            'diet': r_diet,
+            'diet_gbd_weight': v_diet,
+            'total': R_normalized,
+            'behavioral_subtotal': behavioral_risk,
+            'clinical_subtotal': clinical_risk + condition_risk
+        }
+        
+        # Add clinical indicators if present
+        for risk_abbrev, r_value, v_value, contrib in clinical_contributions:
+            if risk_abbrev == 'HBP':
+                r_components['high_bp'] = r_value
+                r_components['high_bp_gbd_weight'] = v_value
+            elif risk_abbrev == 'HTC':
+                r_components['high_cholesterol'] = r_value
+                r_components['high_cholesterol_gbd_weight'] = v_value
+            elif risk_abbrev == 'HPG':
+                r_components['high_glucose'] = r_value
+                r_components['high_glucose_gbd_weight'] = v_value
+        
+        return (R_normalized, r_components)

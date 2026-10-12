@@ -1,137 +1,84 @@
-# Risk Factor Scoring Documentation
+# Risk factor (R), v0.2.0
 
-## Technical Overview
+R measures a person's risk burden on a 0–1 scale: 0 is no risk, 1 is the cap. It sums weighted
+behavioral risks, clinical-indicator risks and condition risks, then divides by 3 and caps at 1.
+Checked line by line against `preact/health_scorer/v020/risk_factor.py` on 2026-10-12.
 
-### 1. Data Ingestion
-- **Survey Data Structure:**
-  - Input is a dictionary containing:
-    - `risk`: responses to risk-related questions (by question key)
-    - `age_days`: individual's age in days
-    - `indicators`, `familyhx`, `exercise_score`, `nutrition_score`: additional health data
-- **Question Mapping:**
-  - Each logical question ID (e.g., 'alcohol', 'smoke') is mapped to a numeric key for efficient lookup.
-  - Accepted responses and options for each question are loaded from a DB-driven mapping.
+```latex
+R = \min\left(1,\; \frac{\sum_j v_j \, r_j \;+\; \sum_k v_k \, r_k \;+\; R_{\text{conditions}}}{3}\right)
+```
 
-### 2. Risk Domain Calculation
-- For each risk domain (alcohol, smoking, drugs, BMI, etc.), a dedicated method extracts and processes the relevant responses:
-  - **Alcohol, Smoking, Drugs:**
-    - Extracts: current use status, days per week, amount per day, last use date.
-    - Frequency (`days per week`) is expected as a numeric value (0–7).
-    - Amount is coerced to a numeric value (0–5+).
-  - **BMI:**
-    - Extracts: height, weight, and units.
-    - Converts all values to metric before calculation.
-  - **Indicators, Family History, Exercise, Nutrition:**
-    - Extracts relevant flags or scores.
+In the model, R sets the curvature `a = -α·R`: more risk, an earlier peak and a faster decline.
 
-### 3. Risk Detection
-- Each domain's `_detect_*_risk` method:
-  - Calls the calculation method for that domain.
-  - If the calculated risk is >0, returns a tuple: (risk_key, risk_value).
-  - Otherwise, returns nothing for that domain.
-- All detected risks are aggregated into a list.
+## Weights (v)
 
-### 4. Risk Lookup by Age
-- For each detected risk, the individual's `age_days` is used to select the correct entry from the `risk_lookup` table.
-  - The lookup provides a base `Risk Factor` and `Age Factor` for each risk and age band.
+Each risk's weight v is the `risk_factor` value in the risk lookup (`risk_lookup`, from the
+database) for the risk's abbreviation and the person's age band. If none matches, v = 0.5. A
+behavioral risk of 0 gets no weight.
 
-### 5. Final Risk Score Calculation
-- For each detected risk:
-  - The final contribution is: `Risk Factor * Age Factor * risk_value`.
-- The total risk score is the sum of all detected risks' contributions.
+## Behavioral risks (r, each 0–1)
 
----
+| Risk | Abbrev. | How r is computed |
+|---|---|---|
+| Smoking | SMK | days a week × packs a day ÷ 21 (7 days × 3 packs), capped at 1. "More than 5 …" answers count as 6 (all three substances). |
+| Alcohol | ALC | drinks a week ÷ heavy-drinking threshold (NIAAA: 8 for women, 15 for men, 8 otherwise), capped at 1 |
+| Drugs | DRG | uses a week × 1 ÷ 35, capped at 1 (there is no amount question, so amount counts as 1) |
+| BMI | BMI | U-curve below |
+| Physical inactivity | PHI | 1 − a3 (the health factor's physical activity) |
+| Diet | DTR | 1 − a5 (the health factor's nutrition) |
 
-## Scientific/Mathematical Details
+**Not currently** (smoking, alcohol, drugs): the current-use value divided by the months since
+the last use (`*lastdate`, `YYYY-MM-DD`). Under one month, or with no date, it is 0.
 
-### 1. Scoring Each Question
-- **Alcohol, Smoking, Drugs:**
-  - If response is "No":
-    - Risk = 0
-  - If response is "Yes":
-    - Risk = (days per week) × (amount per day)
-  - If response is "Not currently":
-    - Risk = (days per week × amount per day) / (months since last use)
-- **BMI:**
-  - BMI = weight (kg) / [height (m)]²
-  - Risk levels:
-    - BMI < 18.5: Underweight (risk = 2)
-    - 18.5 ≤ BMI < 25: Normal (risk = 0)
-    - 25 ≤ BMI < 30: Overweight (risk = 2)
-    - 30 ≤ BMI < 35: Obese I (risk = 5)
-    - 35 ≤ BMI < 40: Obese II (risk = 8)
-    - BMI ≥ 40: Obese III (risk = 10)
-- **Indicators, Family History:**
-  - If present, risk is flagged for the corresponding domain.
-- **Exercise, Nutrition:**
-  - If score < 2, risk is flagged for inactivity or dietary risk.
+**BMI** from weight and height (lbs and inches converted to kg and m):
 
-### 2. Aggregating Detected Risks
-- Each detected risk is represented as (risk_key, risk_value).
-- Example: ("ALC", 10) for alcohol, ("SMK", 5) for smoking, etc.
+| BMI | r |
+|---|---|
+| below 18.5 | (18.5 − BMI) ÷ 6, capped at 1 |
+| 18.5 to < 25 | 0 |
+| 25 to < 30 | 0.2 to 0.4 (linear); 0 if 25–27 and exercising 4+ days a week, 1+ hour a session |
+| 30 to < 35 | 0.5 to 0.7 |
+| 35 to < 40 | 0.7 to 0.9 |
+| 40 and over | 1.0 |
 
-### 3. Applying Age Band Factors
-- For each detected risk, the individual's age (in days) is used to select the correct row in the `risk_lookup` table.
-- The lookup provides:
-  - `Risk Factor`: base risk for the domain
-  - `Age Factor`: multiplier for the individual's age band
+Missing weight, height or a unit gives 0.
 
-### 4. Calculating the Overall Risk Score
-- For each detected risk:
-  - Contribution = `Risk Factor * Age Factor * risk_value`
-- The overall risk score is the sum of all contributions.
+## Clinical-indicator risks
 
-### 5. Example Calculation
-Suppose:
-- Alcohol: Yes, 3 days/week, 2 drinks/day → risk = 6
-- Smoking: Not currently, 2 days/week, 1 pack/day, last used 4 months ago → risk = (2*1)/4 = 0.5
-- BMI: 32 (Obese I) → risk = 5
-- Age: 45 years (16425 days)
-- Lookup for ALC: Risk Factor = 2, Age Factor = 1.1
-- Lookup for SMK: Risk Factor = 3, Age Factor = 1.0
-- Lookup for BMI: Risk Factor = 1.5, Age Factor = 1.2
+High blood pressure (HBP), high cholesterol (HTC) and high glucose (HPG): 1.0 if the person has
+the indicator, 0.5 if from family history, the higher one kept, each times its weight v. A family
+history of stroke or TIA counts as family-history HBP (0.5) unless hypertension (condition 32) is
+listed itself.
 
-Total risk score =
-- Alcohol: 2 * 1.1 * 6 = 13.2
-- Smoking: 3 * 1.0 * 0.5 = 1.5
-- BMI: 1.5 * 1.2 * 5 = 9.0
-- **Total = 23.7**
+## Condition risks
 
----
+For each condition the person reports (multiplier 1.0) and each from family history (0.5), the
+condition's `risk_factor_mappings` give lookup rows. The first row whose age band fits is used:
 
-## Mathematical Equations (LaTeX)
+```latex
+\text{contribution} = \min\left(1,\; \frac{\text{risk\_factor} \times \text{age\_factor} \times m}{1.5}\right)
+```
 
-### 1. Substance Use Risk (Alcohol, Smoking, Drugs)
-Let $f$ be days per week, $a$ be amount per day, $m$ be months since last use.
+Contributions add up, without a cap before the overall ÷ 3.
 
-- If "No":
-  $$
-  R = 0
-  $$
-- If "Yes":
-  $$
-  R = f \times a
-  $$
-- If "Not currently":
-  $$
-  R = \frac{f \times a}{m}
-  $$
+## Outputs
 
-### 2. BMI Risk
-$$
-\text{BMI} = \frac{\text{weight (kg)}}{\text{height (m)}^2}
-$$
-Risk is assigned by BMI range (see documentation).
+`RiskFactorScorer.score()` returns R and each component with its weight, for
+`consumermodel.latent_factors`.
 
-### 3. Risk Lookup and Age Factor
-For each detected risk $i$:
-$$
-\text{Risk Score}_i = \text{Risk Factor}_i \times \text{Age Factor}_i \times R_i
-$$
+## Notes and history
 
-### 4. Total Risk Score
-$$
-\text{Total Risk Score} = \sum_{i} \text{Risk Score}_i
-$$
-
-This documentation covers both the technical and scientific/mathematical aspects of the risk factor scoring system. For further details or code references, see the implementation in `preact/health_scorer/risk_factor.py`.
+- **Clinical-indicator inputs are unused.** Nothing fills `survey_data["indicators"]` or
+  `survey_data["familyhx"]`, so HBP, HTC and HPG come only from the stroke/TIA family rule.
+  Reported hypertension, high cholesterol and diabetes still count, through condition risks
+  (their `risk_factor_mappings` point at the same HBP, HTC and HPG lookup rows). Filling the
+  indicator flags as well would count them twice.
+- `_modulate_risk_by_family_history` (raise a risk 50% for a matching family history) is never
+  called, and it reads a `condition_category` key that the metadata names `category`.
+- Quitting less than a month ago counts as no risk.
+- **Fixed 2026-10-12 (branch `scoring/fixes-2026-10`):**
+  - `smokeamount`, `alcoholamount` and `drugfrequency` are `integer` questions, and their top
+    answers ("More than 5 …") used to be dropped before scoring, so the heaviest users had no
+    risk for that substance.
+  - High cholesterol and glucose were tracked as `HCL` and `HGL` instead of `HTC` and `HPG`, so
+    they never reached `latent_factors`.
